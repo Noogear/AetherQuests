@@ -5,7 +5,7 @@ import com.aether.action.ActionResult;
 import com.aether.action.EvalContext;
 import com.aether.action.ReactionCancellation;
 import com.aether.action.ReactionPlan;
-import com.aether.action.TypedKey;
+import com.aether.runtime.TypedKey;
 import com.aether.advancement.AdvancementService;
 import com.aether.advancement.delivery.DeliveryRequest;
 import com.aether.advancement.delivery.DeliveryResult;

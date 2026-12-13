@@ -1,0 +1,16 @@
+.gradle/
+.gradle-local/
+**/build/
+out/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log

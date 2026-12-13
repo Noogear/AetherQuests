@@ -1,0 +1,16 @@
+id: gatherer
+category: daily
+scope: PLAYER
+enabled: true
+title: '<lang:quest.def.gatherer.title>'
+description: '<lang:quest.def.gatherer.desc>'
+icon: IRON_AXE
+points: 10
+time-limit: 24h
+stages:
+  - id: chop_logs
+    title: '<lang:quest.def.gatherer.stage1>'
+    objectives:
+      - { trigger: 'vanilla:block_break', blocks: ['#minecraft:logs'], target: 32 }
+rewards:
+  - 'give_item: minecraft:emerald 4'

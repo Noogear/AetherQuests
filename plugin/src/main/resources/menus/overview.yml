@@ -1,0 +1,72 @@
+title: '<lang:progress.overview>'
+layout:
+  - '#########'
+  - '#A C Q D#'
+  - '#B L M T#'
+  - '### H ###'
+icons:
+  '#':
+    display: {material: GRAY_STAINED_GLASS_PANE, name: ' ', hide-tooltip: true}
+  'A':
+    display:
+      material: COMPASS
+      name: '<lang:progress.achievements>'
+      lore: ['<lang:progress.overview-adv-lore>']
+    actions:
+      all: ['call: progress:open achievements']
+  'C':
+    display:
+      material: IRON_SWORD
+      name: '<lang:progress.challenges>'
+      lore: ['<lang:progress.overview-chl-lore>']
+    actions:
+      all: ['call: progress:open challenges']
+  'Q':
+    display:
+      material: WRITABLE_BOOK
+      name: '<lang:progress.quests>'
+      lore: ['<lang:progress.overview-qst-lore>']
+    actions:
+      all: ['call: progress:open quests']
+  'D':
+    display:
+      material: CLOCK
+      name: '<lang:progress.daily>'
+      lore: ['<lang:progress.overview-daily-lore>']
+    actions:
+      all: ['call: progress:open daily']
+  'B':
+    display:
+      material: CHEST
+      name: '<lang:progress.claim-box>'
+      lore: ['<lang:progress.overview-box-lore>']
+    actions:
+      all: ['call: progress:open claim_box']
+  'L':
+    display:
+      material: NETHER_STAR
+      name: '<lang:advancement.leaderboard>'
+      lore: ['<lang:progress.overview-lb-lore>']
+    actions:
+      all: ['call: progress:open leaderboard']
+  'M':
+    display:
+      material: BUNDLE
+      name: '<lang:advancement.claim-all>'
+      lore: ['<lang:progress.overview-claim-all-lore>']
+    actions:
+      all: ['call: progress:claim']
+  'T':
+    display:
+      material: BELL
+      name: '<lang:progress.toggle-toast>'
+      lore: ['<lang:progress.toggle-toast-lore>']
+    actions:
+      all: ['call: progress:toggle-toast']
+  'H':
+    display:
+      material: SPYGLASS
+      name: '<lang:progress.toggle-hud>'
+      lore: ['<lang:progress.toggle-hud-lore>']
+    actions:
+      all: ['call: progress:toggle-hud']

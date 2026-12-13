@@ -1,0 +1,14 @@
+name: AetherQuests
+version: '${version}'
+main: com.aether.quests.plugin.AetherQuestsPlugin
+api-version: '26.3'
+folia-supported: true
+load: STARTUP
+dependencies:
+  server:
+    AetherLib: {load: BEFORE, required: true, join-classpath: true}
+    packetevents: {load: BEFORE, required: true, join-classpath: true}
+    PlaceholderAPI: {load: BEFORE, required: false, join-classpath: true}
+permissions:
+  aetherquests.admin:
+    default: op

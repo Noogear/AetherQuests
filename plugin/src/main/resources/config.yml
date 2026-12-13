@@ -1,0 +1,49 @@
+locale: zh_CN
+command:
+  aliases:
+    - adv
+    - achievements
+    - challenges
+    - quests
+database:
+  type: sqlite
+  file: quests.db
+  host: localhost
+  port: 3306
+  database: aetherquests
+  username: ''
+  password: ''
+  table-prefix: ''
+  use-ssl: false
+  allow-public-key-retrieval: false
+  max-pool-size: 4
+rewards:
+  default-claim-mode: auto
+  overflow-channel: claim_box
+advancements:
+  enabled: true
+  hide-vanilla-tabs: false
+  silhouette-icon: GRAY_DYE
+  point-milestones:
+    - points: 15
+      title: '<lang:advancement.journey.milestone>'
+      rewards:
+        - 'reward-group: starter_bonus'
+challenges:
+  enabled: true
+  max-batch: 64
+quests:
+  enabled: true
+  quest-limit: 5
+hud:
+  mode: actionbar
+  throttle-ms: 400
+leaderboard:
+  timezone: system
+  default-points-if-zero: 0
+condition-groups:
+  survival_player:
+    - 'gamemode: SURVIVAL'
+reward-groups:
+  starter_bonus:
+    - 'give_item: experience_bottle 3'

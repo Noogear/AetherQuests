@@ -1,0 +1,20 @@
+id: angler
+category: daily
+scope: PLAYER
+enabled: true
+title: '<lang:quest.def.angler.title>'
+description: '<lang:quest.def.angler.desc>'
+icon: FISHING_ROD
+points: 10
+time-limit: 24h
+stages:
+  - id: catch_fish
+    title: '<lang:quest.def.angler.stage1>'
+    objectives:
+      - { trigger: 'vanilla:fish_catch', items: [cod, salmon, tropical_fish, pufferfish], target: 12 }
+  - id: cook_fish
+    title: '<lang:quest.def.angler.stage2>'
+    objectives:
+      - { trigger: 'vanilla:smelt_item', items: [cooked_cod, cooked_salmon], target: 8 }
+rewards:
+  - 'give_item: minecraft:emerald 8'

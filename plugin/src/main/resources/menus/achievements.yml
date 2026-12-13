@@ -1,0 +1,56 @@
+title: '<lang:progress.achievements>'
+layout:
+  - 'TTTTTTTTT'
+  - '.........'
+  - '.........'
+  - '.........'
+  - '<AOP C B>'
+icons:
+  'T':
+    source: 'advancement:tabs'
+    empty-icon: 'X'
+    display:
+      material: BOOK
+      name: '<tab_title>'
+      lore: ['<lang:advancement.tab-progress>']
+    actions:
+      all: ['call: advancement:tab {tab_id}']
+  '.':
+    source: 'advancement:nodes'
+    empty-icon: 'X'
+    display:
+      material: BOOK
+      name: '<node_title>'
+      lore: ['<node_desc>', '<lang:advancement.progress>', '<lang:advancement.points>', '<status_label>']
+    actions:
+      all: ['call: advancement:detail {node_id}']
+  'X':
+    display: {material: AIR}
+  '<':
+    display: {material: ARROW, name: '<lang:advancement.prev>'}
+    actions:
+      all: ['page: prev']
+  '>':
+    display: {material: ARROW, name: '<lang:advancement.next>'}
+    actions:
+      all: ['page: next']
+  'A':
+    display: {material: BOOK, name: '<lang:advancement.all>'}
+    actions:
+      all: ['call: advancement:all']
+  'O':
+    display: {material: CHEST, name: '<lang:advancement.filter-owner>'}
+    actions:
+      all: ['call: advancement:owner']
+  'P':
+    display: {material: BARREL, name: '<lang:advancement.filter-pending>'}
+    actions:
+      all: ['call: advancement:pending']
+  'C':
+    display: {material: BUNDLE, name: '<lang:advancement.claim-all>'}
+    actions:
+      all: ['call: advancement:claim-all']
+  'B':
+    display: {material: COMPASS, name: '<lang:progress.overview>'}
+    actions:
+      all: ['call: progress:open overview']

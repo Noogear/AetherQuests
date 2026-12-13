@@ -1,0 +1,6 @@
+id: daily
+enabled: true
+quest-limit: 3
+title: '<lang:quest.category.daily.title>'
+description: '<lang:quest.category.daily.desc>'
+icon: CLOCK

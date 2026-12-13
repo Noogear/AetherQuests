@@ -1,0 +1,56 @@
+tab:
+  id: aether:server_journey
+  title: '<lang:advancement.journey.title>'
+  tab-hint: '<lang:advancement.journey.hint>'
+  icon: COMPASS
+  default-visibility: vanilla
+nodes:
+  aether:welcome:
+    title: '<lang:advancement.journey.welcome>'
+    description: '<lang:advancement.journey.welcome-hint>'
+    icon: BOOK
+    visibility: always
+    tags: [journey]
+    points: 5
+    objective: {trigger: 'interactive:checkmark'}
+  aether:mining:
+    parent: aether:welcome
+    title: '<lang:advancement.journey.mining> {tier_roman}'
+    description: '<lang:advancement.journey.mining-hint>'
+    icon: STONE_PICKAXE
+    tags: [journey, mining]
+    objective:
+      trigger: vanilla:block_break
+      blocks: [stone, deepslate]
+    tiers:
+      - points: 5
+        objective: {target: 16}
+      - points: 10
+        frame: goal
+        objective: {target: 64}
+        rewards: ['give_item: torch 16']
+  aether:supplies:
+    parent: aether:welcome
+    title: '<lang:advancement.journey.supplies>'
+    description: '<lang:advancement.journey.supplies-hint>'
+    icon: WHEAT
+    points: 5
+    objective:
+      trigger: interactive:submit_item
+      item: wheat
+      amount: 8
+      consume: true
+    rewards: ['give_item: bread 4']
+  aether:landmark:
+    parent: aether:welcome
+    title: '<lang:advancement.journey.landmark>'
+    description: '<lang:advancement.journey.landmark-hint>'
+    icon: MAP
+    points: 5
+    objective:
+      trigger: spatial:reach_location
+      world: world
+      x: 0
+      y: 64
+      z: 0
+      radius: 32

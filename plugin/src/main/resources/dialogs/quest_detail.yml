@@ -1,0 +1,26 @@
+title: '{quest_title}'
+options: {columns: 2}
+body:
+  detail: '{quest_detail}'
+  status: '<lang:quest.dialog-status>'
+  stage: '<lang:quest.dialog-stage>'
+  progress: '<lang:advancement.progress>'
+  remaining:
+    type: text
+    condition: '{has_remaining} == true'
+    content: '<lang:quest.dialog-remaining>'
+buttons:
+  start:
+    label: '<lang:quest.accept>'
+    condition: '{can_start} == true'
+    actions: ['call: quest:start']
+  pin:
+    label: '<lang:quest.pin>'
+    actions: ['call: quest:pin']
+  cancel:
+    label: '<lang:quest.abandon>'
+    condition: '{can_cancel} == true'
+    actions: ['call: quest:open_cancel']
+exit:
+  label: '<lang:advancement.back>'
+  actions: ['call: quest:back']

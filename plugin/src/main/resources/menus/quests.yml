@@ -1,0 +1,49 @@
+title: '<lang:progress.quests>'
+layout:
+  - 'CCCCCCCCC'
+  - '.........'
+  - '.........'
+  - '.........'
+  - '< A D B >'
+icons:
+  'C':
+    source: 'progress:quest-categories'
+    empty-icon: 'X'
+    display:
+      material: BOOK
+      name: '<category_title>'
+      lore: ['<category_desc>', '<lang:quest.category-limit>']
+    actions:
+      all: ['call: progress:filter-category {category_id}']
+  '.':
+    source: 'progress:quests'
+    empty-icon: 'X'
+    display:
+      material: WRITABLE_BOOK
+      name: '<title>'
+      lore: ['<desc>', '<lang:quest.menu-entry>', '<lang:quest.menu-progress>', '<lang:quest.menu-hint>']
+    actions:
+      left: ['call: progress:quest-detail {id}']
+      right: ['call: progress:quest-cancel-prompt {id}']
+  'X':
+    display: {material: AIR}
+  '<':
+    display: {material: ARROW, name: '<lang:advancement.prev>'}
+    actions:
+      all: ['page: prev']
+  '>':
+    display: {material: ARROW, name: '<lang:advancement.next>'}
+    actions:
+      all: ['page: next']
+  'A':
+    display: {material: BOOK, name: '<lang:advancement.all>'}
+    actions:
+      all: ['call: progress:filter-category']
+  'D':
+    display: {material: CLOCK, name: '<lang:progress.daily>'}
+    actions:
+      all: ['call: progress:open daily']
+  'B':
+    display: {material: COMPASS, name: '<lang:progress.overview>'}
+    actions:
+      all: ['call: progress:open overview']

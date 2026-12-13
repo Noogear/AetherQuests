@@ -1,0 +1,44 @@
+title: '<lang:progress.challenges>'
+layout:
+  - 'TTTTTTTTT'
+  - '.........'
+  - '.........'
+  - '.........'
+  - '< A   B >'
+icons:
+  'T':
+    source: 'progress:challenge-tiers'
+    empty-icon: 'X'
+    display:
+      material: CHEST
+      name: '<tier_title>'
+      lore: ['<tier_desc>', '<lang:challenge.tier-progress>', '<lang:challenge.tier-waiver>', '<status_label>']
+    actions:
+      all: ['call: progress:filter-tier {tier_id}']
+  '.':
+    source: 'progress:challenges'
+    empty-icon: 'X'
+    display:
+      material: WHEAT
+      name: '<title>'
+      lore: ['<desc>', '<lang:challenge.menu-entry>', '<lang:challenge.menu-cooldown>', '<lang:challenge.menu-hint>']
+    actions:
+      all: ['call: progress:challenge-detail {id}']
+  'X':
+    display: {material: AIR}
+  '<':
+    display: {material: ARROW, name: '<lang:advancement.prev>'}
+    actions:
+      all: ['page: prev']
+  '>':
+    display: {material: ARROW, name: '<lang:advancement.next>'}
+    actions:
+      all: ['page: next']
+  'A':
+    display: {material: BOOK, name: '<lang:advancement.all>'}
+    actions:
+      all: ['call: progress:filter-tier']
+  'B':
+    display: {material: COMPASS, name: '<lang:progress.overview>'}
+    actions:
+      all: ['call: progress:open overview']

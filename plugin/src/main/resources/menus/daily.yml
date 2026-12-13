@@ -1,0 +1,35 @@
+title: '<lang:progress.daily>'
+layout:
+  - '.........'
+  - '.........'
+  - '.........'
+  - '<  Q B  >'
+icons:
+  '.':
+    source: 'progress:daily-quests'
+    empty-icon: 'X'
+    display:
+      material: CLOCK
+      name: '<title>'
+      lore: ['<desc>', '<lang:quest.menu-entry>', '<lang:quest.menu-progress>', '<lang:quest.daily-reset-in>', '<lang:quest.menu-hint>']
+    actions:
+      left: ['call: progress:quest-detail {id}']
+      right: ['call: progress:quest-cancel-prompt {id}']
+  'X':
+    display: {material: AIR}
+  '<':
+    display: {material: ARROW, name: '<lang:advancement.prev>'}
+    actions:
+      all: ['page: prev']
+  '>':
+    display: {material: ARROW, name: '<lang:advancement.next>'}
+    actions:
+      all: ['page: next']
+  'Q':
+    display: {material: WRITABLE_BOOK, name: '<lang:progress.quests>'}
+    actions:
+      all: ['call: progress:open quests']
+  'B':
+    display: {material: COMPASS, name: '<lang:progress.overview>'}
+    actions:
+      all: ['call: progress:open overview']

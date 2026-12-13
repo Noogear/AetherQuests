@@ -1,0 +1,11 @@
+id: daily
+enabled: true
+scope: PLAYER
+schedule: "0 0 * * *"
+draw-count: 1
+no-repeat-last: true
+entries:
+  - quest: angler
+    weight: 1
+  - quest: gatherer
+    weight: 1

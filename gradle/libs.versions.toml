@@ -1,0 +1,21 @@
+[versions]
+aetherLib = "1.0.0"
+paper = "26.3.build.273-stable"
+packetevents = "2.14.0"
+sparrowUi = "beta.38"
+sqlite = "3.49.1.0"
+jetbrainsAnnotations = "24.1.0"
+junit = "5.11.4"
+caffeine = "3.2.3"
+gson = "2.14.0"
+
+[libraries]
+aether-bom = { module = "com.aether:aether-bom", version.ref = "aetherLib" }
+paper-api = { module = "io.papermc.paper:paper-api", version.ref = "paper" }
+packetevents-spigot = { module = "com.github.retrooper:packetevents-spigot", version.ref = "packetevents" }
+sparrow-ui = { module = "net.momirealms:sparrow-ui", version.ref = "sparrowUi" }
+sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite" }
+jetbrains-annotations = { module = "org.jetbrains:annotations", version.ref = "jetbrainsAnnotations" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+caffeine = { module = "com.github.ben-manes.caffeine:caffeine", version.ref = "caffeine" }
+gson = { module = "com.google.code.gson:gson", version.ref = "gson" }

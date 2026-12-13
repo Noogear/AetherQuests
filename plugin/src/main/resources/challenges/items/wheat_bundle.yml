@@ -1,0 +1,18 @@
+id: wheat_bundle
+tier: starter
+scope: PLAYER
+enabled: true
+title: '<lang:challenge.item.wheat_bundle.title>'
+description: '<lang:challenge.item.wheat_bundle.desc>'
+icon: WHEAT
+atomic-submit: true
+repeatable: true
+max-times: 20
+cooldown: 1h
+points: 5
+objectives:
+  - { trigger: 'interactive:submit_item', item: 'minecraft:wheat', amount: 64 }
+first-rewards:
+  - 'give_item: minecraft:emerald 4'
+repeat-rewards:
+  - 'give_item: minecraft:bone_meal 16'

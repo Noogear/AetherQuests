@@ -1,0 +1,9 @@
+title: '<lang:quest.confirm-cancel-title>'
+body:
+  prompt: '<lang:quest.confirm-cancel-body>'
+'yes':
+  label: '<lang:quest.confirm-cancel-yes>'
+  actions: ['call: quest:confirm_cancel']
+'no':
+  label: '<lang:quest.confirm-cancel-no>'
+  actions: ['call: quest:cancel_back']

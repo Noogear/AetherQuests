@@ -1,0 +1,11 @@
+id: starter
+scope: PLAYER
+order: 0
+waiver: 0
+enabled: true
+title: '<lang:challenge.tier.starter.title>'
+description: '<lang:challenge.tier.starter.desc>'
+icon: HAY_BLOCK
+locked-icon: IRON_BARS
+tier-rewards:
+  - 'give_item: minecraft:bread 4'

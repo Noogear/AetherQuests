@@ -1,0 +1,33 @@
+title: '<lang:progress.claim-box>'
+layout:
+  - '.........'
+  - '.........'
+  - '.........'
+  - '<  C B  >'
+icons:
+  '.':
+    source: 'progress:claim-box'
+    empty-icon: 'X'
+    display:
+      name: '<entry_title>'
+      lore: ['<lang:progress.claim-source>', '{reward_lines}', '<lang:progress.claim-box-hint>']
+    actions:
+      all: ['call: progress:claim-entry {entry_id}']
+  'X':
+    display: {material: AIR}
+  '<':
+    display: {material: ARROW, name: '<lang:advancement.prev>'}
+    actions:
+      all: ['page: prev']
+  '>':
+    display: {material: ARROW, name: '<lang:advancement.next>'}
+    actions:
+      all: ['page: next']
+  'C':
+    display: {material: BUNDLE, name: '<lang:advancement.claim-all>'}
+    actions:
+      all: ['call: progress:claim']
+  'B':
+    display: {material: COMPASS, name: '<lang:progress.overview>'}
+    actions:
+      all: ['call: progress:open overview']

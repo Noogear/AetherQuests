@@ -1,0 +1,63 @@
+title: '<lang:advancement.leaderboard>'
+layout:
+  - '.........'
+  - '.........'
+  - '.........'
+  - '<AWMPI B>'
+icons:
+  '.':
+    source: 'progress:leaderboard'
+    empty-icon: 'X'
+    display:
+      material: PAPER
+      name: '<lang:advancement.rank>'
+      lore: ['<lang:advancement.points>']
+  'X':
+    display: {material: AIR}
+  '<':
+    display: {material: ARROW, name: '<lang:advancement.prev>'}
+    actions:
+      all: ['page: prev']
+  '>':
+    display: {material: ARROW, name: '<lang:advancement.next>'}
+    actions:
+      all: ['page: next']
+  'A':
+    display:
+      material: CLOCK
+      name: '<lang:leaderboard.period.all>'
+      lore: ['<lang:leaderboard.current-filter>']
+    actions:
+      all: ['call: progress:lb-period all']
+  'W':
+    display:
+      material: SUNFLOWER
+      name: '<lang:leaderboard.period.week>'
+      lore: ['<lang:leaderboard.current-filter>']
+    actions:
+      all: ['call: progress:lb-period week']
+  'M':
+    display:
+      material: GOLD_INGOT
+      name: '<lang:leaderboard.period.month>'
+      lore: ['<lang:leaderboard.current-filter>']
+    actions:
+      all: ['call: progress:lb-period month']
+  'P':
+    display:
+      material: PLAYER_HEAD
+      name: '<lang:leaderboard.scope.player>'
+      lore: ['<lang:leaderboard.current-filter>']
+    actions:
+      all: ['call: progress:lb-scope player']
+  'I':
+    display:
+      material: GRASS_BLOCK
+      name: '<lang:leaderboard.scope.island>'
+      lore: ['<lang:leaderboard.current-filter>']
+    actions:
+      all: ['call: progress:lb-scope island']
+  'B':
+    display: {material: COMPASS, name: '<lang:progress.overview>'}
+    actions:
+      all: ['call: progress:open overview']

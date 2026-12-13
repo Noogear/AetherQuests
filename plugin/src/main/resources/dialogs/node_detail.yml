@@ -1,0 +1,25 @@
+title: '{node_title}'
+options: {columns: 2}
+body:
+  detail: '{node_detail}'
+  progress: '<lang:advancement.progress>'
+  points: '<lang:advancement.points>'
+  first_clear:
+    type: text
+    condition: '{has_first_clear} == true'
+    content: '<lang:advancement.first-clear-line>'
+buttons:
+  interact:
+    label: '<lang:advancement.interact>'
+    condition: '{interactive} == true'
+    actions: ['call: advancement:interact']
+  claim:
+    label: '<lang:advancement.claim>'
+    condition: '{claimable} == true'
+    actions: ['call: advancement:claim']
+  pin:
+    label: '<lang:advancement.pin>'
+    actions: ['call: advancement:pin']
+exit:
+  label: '<lang:advancement.back>'
+  actions: ['call: advancement:back']

@@ -1,0 +1,27 @@
+title: '{challenge_title}'
+options: {columns: 2}
+body:
+  detail: '{challenge_detail}'
+  objectives: '<lang:challenge.dialog-objectives>'
+  completions: '<lang:challenge.dialog-completions>'
+  cooldown: '<lang:challenge.dialog-cooldown>'
+  points: '<lang:advancement.points>'
+buttons:
+  submit_one:
+    label: '<lang:challenge.submit-one>'
+    condition: '{can_submit} == true'
+    actions: ['call: challenge:submit_one']
+  submit_five:
+    label: '<lang:challenge.submit-five>'
+    condition: '{can_batch} == true'
+    actions: ['call: challenge:submit_five']
+  submit_max:
+    label: '<lang:challenge.submit-max>'
+    condition: '{can_batch} == true'
+    actions: ['call: challenge:submit_max']
+  pin:
+    label: '<lang:challenge.pin>'
+    actions: ['call: challenge:pin']
+exit:
+  label: '<lang:advancement.back>'
+  actions: ['call: challenge:back']

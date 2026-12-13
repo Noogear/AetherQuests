@@ -958,20 +958,21 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         if (timedQuests.isEmpty()) return 0;
         int expiredCount = 0;
         Catalog snap = this.catalog;
-        for (var entry : List.copyOf(timedQuests.entrySet())) {
+        for (var entry : timedQuests.entrySet()) {
             if (entry.getValue() > now) continue;
             ActiveKey key = entry.getKey();
             Owner owner = key.owner();
             Definition def = snap.defsById().get(key.questId());
             if (def == null) {
-                timedQuests.remove(key);
+                timedQuests.remove(key, entry.getValue());
                 continue;
             }
             boolean didExpire = false;
             synchronized (modes.lock(owner)) {
                 ActiveQuestState active = storage.getActiveQuest(owner, def.id());
                 if (active == null) {
-                    timedQuests.remove(key);
+                    // A cold read schedules a preload. Keep the deadline until absence is confirmed.
+                    if (storage.isOwnerLoaded(owner)) timedQuests.remove(key, entry.getValue());
                 } else if (active.expiresAt() > 0L && active.expiresAt() <= now) {
                     expireActiveLocked(owner, def, active);
                     didExpire = true;

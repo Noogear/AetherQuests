@@ -1,8 +1,14 @@
+plugins {
+    id("com.aether.java25") apply false
+    id("com.aether.library") apply false
+    id("com.aether.plugin") apply false
+    id("com.aether.purity")
+}
+
 subprojects {
-    apply(plugin = "java-library")
+    if (name == "engine") apply(plugin = "com.aether.java25")
     group = "com.aether.quests"
     version = "0.1.0"
-
     repositories {
         mavenCentral()
         maven("https://repo.papermc.io/repository/maven-public/")
@@ -10,13 +16,8 @@ subprojects {
         maven("https://repo.momirealms.net/releases/")
         maven("https://repo.momirealms.net/snapshots/")
     }
+}
 
-    extensions.configure<JavaPluginExtension> {
-        toolchain.languageVersion.set(JavaLanguageVersion.of(25))
-    }
-    tasks.withType<JavaCompile>().configureEach {
-        options.encoding = "UTF-8"
-        options.release.set(25)
-    }
-    tasks.withType<Test>().configureEach { useJUnitPlatform() }
+aetherPurity {
+    forbiddenApiImportPrefixes.set(listOf("com.aether.quests.engine.", "com.aether.quests.plugin."))
 }

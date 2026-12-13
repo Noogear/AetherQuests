@@ -28,6 +28,30 @@ import static org.junit.jupiter.api.Assertions.*;
 class ProgressStorageTest {
 
     @Test
+    void coldResetOnlyInvalidatesTheSelectedDomain(@TempDir Path root) throws Exception {
+        var id = UUID.randomUUID();
+        var owner = new Owner(ScopeType.PLAYER, id);
+        try (var db = AetherDatabase.builder(root, DatabaseConfig.sqlite("reset.db", "")).build()) {
+            db.initialize();
+            try (var storage = new ProgressStorage(db, ZoneOffset.UTC, TestKit.STUB_CODEC)) {
+                storage.putChallenge(owner, "keep", new ChallengeState(3, 10, 0, List.of(), 1));
+            }
+            try (var storage = new ProgressStorage(db, ZoneOffset.UTC, TestKit.STUB_CODEC)) {
+                storage.resetQuestScopeAsync(ScopeType.PLAYER, id, null).join();
+                var loads = new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+                for (int i = 0; i < 100; i++) {
+                    loads.add(storage.loadOwnerAsync(owner));
+                    loads.add(storage.loadPlayerClaimsAsync(id));
+                }
+                java.util.concurrent.CompletableFuture.allOf(loads.toArray(java.util.concurrent.CompletableFuture[]::new)).join();
+                assertTrue(storage.isOwnerLoaded(owner));
+                assertEquals(3, storage.getChallenge(owner, "keep").completionCount());
+            }
+        }
+    }
+
+
+    @Test
     void dedicatedTablesAndTypedScopeKeyRoundTripAcrossRestart(@TempDir Path root) throws Exception {
         UUID playerUuid = UUID.randomUUID();
         UUID islandUuid = UUID.randomUUID();

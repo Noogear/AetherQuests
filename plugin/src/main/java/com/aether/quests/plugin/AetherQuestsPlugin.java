@@ -4,27 +4,22 @@ import com.aether.config.core.ConfigManager;
 import com.aether.config.paper.MessageBundle;
 import com.aether.config.yaml.YamlFormat;
 import com.aether.runtime.hub.AetherServiceHub;
-import org.bukkit.plugin.java.JavaPlugin;
+import com.aether.kernel.AetherPlugin;
+import com.aether.kernel.ModuleGraph;
+import com.aether.extension.ResourceScope;
 
-public final class AetherQuestsPlugin extends JavaPlugin {
+public final class AetherQuestsPlugin extends AetherPlugin {
     @Override
-    public void onEnable() {
-        if (!AetherServiceHub.validateEnvironment(this)) return;
+    protected void installModules(ModuleGraph graph) {
+        graph.add("advancement", this::installAdvancement);
+    }
+
+    private void installAdvancement(ResourceScope scope) throws Exception {
         saveDefaultConfig();
         var config = ConfigManager.builder().format(YamlFormat.create()).build();
         var messages = MessageBundle.loadDefault(config, getDataPath(), this::getResource,
                 getConfig().getString("locale", "zh_CN"), "lang/zh_CN.yml", "lang/en_US.yml");
         messages.setPlugin(this);
-        try {
-            AdvancementModule.install(this, AetherServiceHub.forPlugin(this), config, messages);
-        } catch (Exception error) {
-            AetherServiceHub.closePluginScope(this);
-            throw new IllegalStateException("Cannot enable AetherQuests", error);
-        }
-    }
-
-    @Override
-    public void onDisable() {
-        AetherServiceHub.closePluginScope(this);
+        AdvancementModule.install(this, AetherServiceHub.forPlugin(this), config, messages);
     }
 }

@@ -1,18 +1,22 @@
 package com.aether.quests.plugin;
 
+import com.aether.config.diagnostic.ConfigDiagnostics;
+import com.aether.config.node.ConfigDocument;
+import com.aether.config.node.ConfigNode;
+import com.aether.config.yaml.YamlFormat;
 import com.aether.item.CustomItemProvider;
 import com.aether.item.CustomItemRegistry;
-import org.bukkit.configuration.InvalidConfigurationException;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.inventory.ItemStack;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -36,6 +40,7 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
     }
 
     private static final Pattern ID = Pattern.compile("[a-z0-9_-]{1,64}");
+    private static final YamlFormat YAML = YamlFormat.create();
 
     private final Path file;
     private final ItemSerializer serializer;
@@ -44,11 +49,11 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
     private volatile boolean active;
     private volatile boolean closed;
 
-    public SavedItems(Path root) throws IOException, InvalidConfigurationException {
+    public SavedItems(Path root) throws IOException {
         this(root, ItemSerializer.PAPER);
     }
 
-    SavedItems(Path root, ItemSerializer serializer) throws IOException, InvalidConfigurationException {
+    SavedItems(Path root, ItemSerializer serializer) throws IOException {
         this.file = Objects.requireNonNull(root, "root").resolve("saved_items.yml");
         this.serializer = Objects.requireNonNull(serializer, "serializer");
         this.ioExecutor = Executors.newSingleThreadExecutor(runnable -> {
@@ -59,16 +64,22 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
         reload();
     }
 
-    public Map<String, ItemStack> parseFromDisk() throws IOException, InvalidConfigurationException {
+    public Map<String, ItemStack> parseFromDisk() throws IOException {
         var map = new TreeMap<String, ItemStack>();
         if (Files.exists(file)) {
-            var yaml = new YamlConfiguration();
+            ConfigDiagnostics diag = new ConfigDiagnostics();
+            ConfigNode.MapNode rootNode;
             try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                yaml.load(reader);
+                rootNode = YAML.parse(file.getFileName().toString(), reader, diag);
             }
-            for (String key : yaml.getKeys(false)) {
+            if (diag.hasErrors()) {
+                throw new IllegalArgumentException("Invalid saved_items.yml: " + diag.formatAll());
+            }
+            for (var entry : rootNode.entries().entrySet()) {
+                String key = entry.getKey();
                 String id = normalize(key);
-                String data = yaml.getString(key);
+                Object raw = entry.getValue().value().rawValue();
+                String data = raw instanceof String s ? s : null;
                 if (data == null || data.isBlank()) {
                     throw new IllegalArgumentException("Invalid saved item: " + key);
                 }
@@ -86,7 +97,7 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
         publish(parsed);
     }
 
-    public synchronized void reload() throws IOException, InvalidConfigurationException {
+    public synchronized void reload() throws IOException {
         if (closed) throw new IllegalStateException("SavedItems is closed");
         publish(parseFromDisk());
     }
@@ -95,7 +106,7 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
         return CompletableFuture.runAsync(() -> {
             try {
                 reload();
-            } catch (IOException | InvalidConfigurationException error) {
+            } catch (IOException error) {
                 throw new CompletionException(error);
             }
         }, ioExecutor);
@@ -110,9 +121,6 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
         write(next);
     }
 
-    /**
-     * Asynchronously saves a pre-cloned item snapshot (must be captured on the player's entity thread first).
-     */
     public CompletableFuture<Void> saveAsync(String id, ItemStack clonedSnapshot) {
         String normalized = normalize(id);
         if (clonedSnapshot == null || clonedSnapshot.isEmpty()) {
@@ -158,15 +166,19 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
     }
 
     private void write(Map<String, ItemStack> next) throws IOException {
-        var yaml = new YamlConfiguration();
-        next.forEach((id, item) -> yaml.set(id, Base64.getEncoder().encodeToString(serializer.serialize(item))));
+        Map<String, Object> serialized = new LinkedHashMap<>();
+        next.forEach((id, item) -> serialized.put(id, Base64.getEncoder().encodeToString(serializer.serialize(item))));
+        ConfigNode.MapNode node = (ConfigNode.MapNode) ConfigDocument.toNode(serialized);
+        StringWriter writer = new StringWriter(256);
+        YAML.write(node, writer);
+
         Path parent = file.toAbsolutePath().getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
         Path staging = Files.createTempFile(parent != null ? parent : Path.of("."), "saved-items-", ".tmp");
         try {
-            Files.writeString(staging, yaml.saveToString(), StandardCharsets.UTF_8);
+            Files.writeString(staging, writer.toString(), StandardCharsets.UTF_8);
             try {
                 Files.move(staging, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException moveError) {

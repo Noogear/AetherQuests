@@ -1,14 +1,14 @@
 package com.aether.quests.plugin;
 
 import com.aether.config.core.ConfigManager;
+import com.aether.config.diagnostic.ConfigDiagnostics;
+import com.aether.config.node.ConfigNode;
 import com.aether.config.paper.MessageBundle;
 import com.aether.config.yaml.YamlFormat;
 import com.aether.quests.plugin.ui.AchievementUiHost;
 import com.aether.quests.plugin.ui.ProgressSchemaExporter;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -88,20 +88,19 @@ class DefaultUiValidationTest {
     }
 
     private static Set<String> flattenLeafKeys(Path file) throws Exception {
-        var yaml = new YamlConfiguration();
+        ConfigNode.MapNode root;
         try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-            yaml.load(reader);
+            root = YamlFormat.create().parse(file.getFileName().toString(), reader, new ConfigDiagnostics());
         }
         var keys = new TreeSet<String>();
-        collectLeaves("", yaml, keys);
+        collectLeaves("", root, keys);
         return keys;
     }
 
-    private static void collectLeaves(String prefix, ConfigurationSection section, Set<String> out) {
-        for (String key : section.getKeys(false)) {
-            String full = prefix.isEmpty() ? key : prefix + "." + key;
-            Object val = section.get(key);
-            if (val instanceof ConfigurationSection nested) {
+    private static void collectLeaves(String prefix, ConfigNode.MapNode section, Set<String> out) {
+        for (var entry : section.entries().entrySet()) {
+            String full = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
+            if (entry.getValue().value() instanceof ConfigNode.MapNode nested) {
                 collectLeaves(full, nested, out);
             } else {
                 out.add(full);

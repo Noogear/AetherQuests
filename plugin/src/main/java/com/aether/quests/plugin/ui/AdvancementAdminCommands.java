@@ -2,6 +2,9 @@ package com.aether.quests.plugin.ui;
 
 import com.aether.advancement.AdvancementEngine;
 import com.aether.advancement.model.ResetOptions;
+import com.aether.command.annotation.Arg;
+import com.aether.command.annotation.Perm;
+import com.aether.command.annotation.Sub;
 import com.aether.config.paper.MessageBundle;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.QuestService;
@@ -15,17 +18,13 @@ import com.aether.quests.plugin.ui.AdvancementCommandRegistrar.ParsedSetAdd;
 import com.aether.quests.plugin.ui.AdvancementCommandRegistrar.ParsedStateCommand;
 import com.aether.quests.plugin.ui.AdvancementCommandRegistrar.ParsedTriggerEmit;
 import com.aether.quests.plugin.ui.AdvancementCommandRegistrar.TargetKind;
+import com.aether.quests.plugin.ui.AdvancementCommandRegistrar.Token;
 import com.aether.runtime.scheduler.AetherScheduler;
 import com.aether.text.TagArgs;
 import com.aether.trigger.action.TriggerActionLibrary;
 import com.aether.trigger.builtin.ExternalSignalChannel;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
-import com.mojang.brigadier.arguments.StringArgumentType;
-import com.mojang.brigadier.builder.LiteralArgumentBuilder;
-import com.mojang.brigadier.context.CommandContext;
-import io.papermc.paper.command.brigadier.CommandSourceStack;
-import io.papermc.paper.command.brigadier.Commands;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -44,21 +43,18 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.format;
-import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.isAdmin;
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.parseGroupKind;
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.parseResetTail;
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.parseSetAddArgs;
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.parseStateArgs;
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.parseTargetKind;
 import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.parseTriggerEmitArgs;
-import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.string;
-import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.suggestStrings;
-import static com.aether.quests.plugin.ui.AdvancementCommandRegistrar.tokenArgument;
 
 /**
- * Administrative Brigadier command tree extracted from {@link AdvancementCommandRegistrar}.
+ * Declarative {@code aether-command} administrative command group under {@code /aq admin ...}.
  */
-final class AdvancementAdminCommands {
+@Perm("aetherquests.admin")
+public final class AdvancementAdminCommands {
     private static final DateTimeFormatter FIRST_CLEAR_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final AdvancementCommandRegistrar parent;
@@ -99,114 +95,130 @@ final class AdvancementAdminCommands {
         this.reloader = reloader;
     }
 
-    LiteralArgumentBuilder<CommandSourceStack> buildAdmin() {
-        return Commands.literal("admin").requires(AdvancementCommandRegistrar::isAdmin)
-                .then(buildAdminGrantRevoke("grant", true))
-                .then(buildAdminGrantRevoke("revoke", false))
-                .then(buildAdminSetAdd("set", false))
-                .then(buildAdminSetAdd("add", true))
-                .then(buildAdminGroup("grant-group"))
-                .then(buildAdminGroup("revoke-group"))
-                .then(buildAdminGroup("reset-group"))
-                .then(buildAdminEnableDisable("enable", true))
-                .then(buildAdminEnableDisable("disable", false))
-                .then(buildAdminItem())
-                .then(buildAdminReset())
-                .then(buildAdminResetScope())
-                .then(buildAdminResetClaims())
-                .then(buildAdminInspect())
-                .then(buildAdminFirstClear())
-                .then(buildAdminPool())
-                .then(buildAdminOpen())
-                .then(buildAdminTrigger())
-                .then(buildAdminState())
-                .then(buildAdminValidate())
-                .then(buildAdminReload())
-                .then(buildAdminSchema());
+    List<String> savedItemIds() {
+        return savedItems.ids();
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminGrantRevoke(String op, boolean grant) {
-        return Commands.literal(op)
-                .then(Commands.argument("target", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .then(Commands.argument("kind", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(List.of("adv", "chl", "qst"), b))
-                                .then(Commands.argument("id", tokenArgument())
-                                        .suggests((ctx, b) -> parent.suggestIdsForKind(string(ctx, "kind"), b))
-                                        .executes(ctx -> {
-                                            CommandSender sender = ctx.getSource().getSender();
-                                            TargetKind kind;
-                                            try {
-                                                kind = parseTargetKind(string(ctx, "kind"));
-                                            } catch (IllegalArgumentException invalid) {
-                                                messages.sendArgs(sender, "advancement.invalid-command");
-                                                return 0;
-                                            }
-                                            String id = string(ctx, "id");
-                                            return parent.withResolvedPlayer(sender, string(ctx, "target"), resolved -> {
-                                                boolean ok = switch (kind) {
-                                                    case ADV -> grant ? engine.grant(resolved.uuid(), id) : engine.revoke(resolved.uuid(), id);
-                                                    case CHL -> grant ? challenges.complete(resolved.uuid(), id) : challenges.revoke(resolved.uuid(), id);
-                                                    case QST -> grant ? quests.complete(resolved.uuid(), id) : quests.revoke(resolved.uuid(), id);
-                                                };
-                                                messages.sendArgs(sender, ok ? "advancement.admin-updated" : "advancement.unknown-node");
-                                            });
-                                        }))));
+    @Sub("admin grant")
+    public void grant(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-ids") Token id
+    ) {
+        executeGrantRevoke(sender, target.value(), kindToken.value(), id.value(), true);
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminSetAdd(String op, boolean relative) {
-        return Commands.literal(op)
-                .then(Commands.argument("target", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .then(Commands.argument("kind", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(List.of("adv", "chl", "qst"), b))
-                                .then(Commands.argument("id", tokenArgument())
-                                        .suggests((ctx, b) -> parent.suggestIdsForKind(string(ctx, "kind"), b))
-                                        .then(Commands.argument("args", StringArgumentType.greedyString())
-                                                .executes(ctx -> {
-                                                    CommandSender sender = ctx.getSource().getSender();
-                                                    TargetKind kind;
-                                                    ParsedSetAdd parsed;
-                                                    try {
-                                                        kind = parseTargetKind(string(ctx, "kind"));
-                                                        parsed = parseSetAddArgs(string(ctx, "args"));
-                                                    } catch (IllegalArgumentException invalid) {
-                                                        messages.sendArgs(sender, "advancement.invalid-command");
-                                                        return 0;
-                                                    }
-                                                    String id = string(ctx, "id");
-                                                    return parent.withResolvedPlayer(sender, string(ctx, "target"), resolved -> {
-                                                        boolean ok = switch (kind) {
-                                                            case ADV -> engine.setProgress(resolved.uuid(), id, parsed.objectiveIndex(), parsed.amount(), relative);
-                                                            case CHL -> challenges.setProgress(resolved.uuid(), id, parsed.objectiveIndex(), parsed.amount(), relative);
-                                                            case QST -> quests.setProgress(resolved.uuid(), id, parsed.objectiveIndex(), parsed.amount(), relative);
-                                                        };
-                                                        messages.sendArgs(sender, ok ? "advancement.admin-updated" : "advancement.unknown-node");
-                                                    });
-                                                })))));
+    @Sub("admin revoke")
+    public void revoke(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-ids") Token id
+    ) {
+        executeGrantRevoke(sender, target.value(), kindToken.value(), id.value(), false);
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminGroup(String op) {
-        return Commands.literal(op)
-                .then(Commands.argument("target", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .then(Commands.argument("groupKind", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(List.of("tab", "tier", "category"), b))
-                                .then(Commands.argument("groupId", tokenArgument())
-                                        .suggests((ctx, b) -> parent.suggestGroupsForKind(string(ctx, "groupKind"), b))
-                                        .executes(ctx -> {
-                                            CommandSender sender = ctx.getSource().getSender();
-                                            GroupKind kind;
-                                            try {
-                                                kind = parseGroupKind(string(ctx, "groupKind"));
-                                            } catch (IllegalArgumentException invalid) {
-                                                messages.sendArgs(sender, "advancement.invalid-command");
-                                                return 0;
-                                            }
-                                            String groupId = string(ctx, "groupId");
-                                            return parent.withResolvedPlayer(sender, string(ctx, "target"), resolved ->
-                                                    executeGroupOp(sender, resolved.uuid(), op, kind, groupId));
-                                        }))));
+    private void executeGrantRevoke(CommandSender sender, String targetRaw, String kindRaw, String id, boolean grant) {
+        TargetKind kind;
+        try {
+            kind = parseTargetKind(kindRaw);
+        } catch (IllegalArgumentException invalid) {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
+        }
+        parent.withResolvedPlayer(sender, targetRaw, resolved -> {
+            boolean ok = switch (kind) {
+                case ADV -> grant ? engine.grant(resolved.uuid(), id) : engine.revoke(resolved.uuid(), id);
+                case CHL -> grant ? challenges.complete(resolved.uuid(), id) : challenges.revoke(resolved.uuid(), id);
+                case QST -> grant ? quests.complete(resolved.uuid(), id) : quests.revoke(resolved.uuid(), id);
+            };
+            messages.sendArgs(sender, ok ? "advancement.admin-updated" : "advancement.unknown-node");
+        });
+    }
+
+    @Sub("admin set")
+    public void setProgress(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-ids") Token id,
+            @Arg(value = "args", greedy = true) String args
+    ) {
+        executeSetAdd(sender, target.value(), kindToken.value(), id.value(), args, false);
+    }
+
+    @Sub("admin add")
+    public void addProgress(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-ids") Token id,
+            @Arg(value = "args", greedy = true) String args
+    ) {
+        executeSetAdd(sender, target.value(), kindToken.value(), id.value(), args, true);
+    }
+
+    private void executeSetAdd(CommandSender sender, String targetRaw, String kindRaw, String id, String args, boolean relative) {
+        TargetKind kind;
+        ParsedSetAdd parsed;
+        try {
+            kind = parseTargetKind(kindRaw);
+            parsed = parseSetAddArgs(args);
+        } catch (IllegalArgumentException invalid) {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
+        }
+        parent.withResolvedPlayer(sender, targetRaw, resolved -> {
+            boolean ok = switch (kind) {
+                case ADV -> engine.setProgress(resolved.uuid(), id, parsed.objectiveIndex(), parsed.amount(), relative);
+                case CHL -> challenges.setProgress(resolved.uuid(), id, parsed.objectiveIndex(), parsed.amount(), relative);
+                case QST -> quests.setProgress(resolved.uuid(), id, parsed.objectiveIndex(), parsed.amount(), relative);
+            };
+            messages.sendArgs(sender, ok ? "advancement.admin-updated" : "advancement.unknown-node");
+        });
+    }
+
+    @Sub("admin grant-group")
+    public void grantGroup(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "groupKind", suggest = "group-kinds") Token groupKind,
+            @Arg(value = "groupId", suggest = "all-groups") Token groupId
+    ) {
+        dispatchGroupOp(sender, target.value(), "grant-group", groupKind.value(), groupId.value());
+    }
+
+    @Sub("admin revoke-group")
+    public void revokeGroup(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "groupKind", suggest = "group-kinds") Token groupKind,
+            @Arg(value = "groupId", suggest = "all-groups") Token groupId
+    ) {
+        dispatchGroupOp(sender, target.value(), "revoke-group", groupKind.value(), groupId.value());
+    }
+
+    @Sub("admin reset-group")
+    public void resetGroup(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "groupKind", suggest = "group-kinds") Token groupKind,
+            @Arg(value = "groupId", suggest = "all-groups") Token groupId
+    ) {
+        dispatchGroupOp(sender, target.value(), "reset-group", groupKind.value(), groupId.value());
+    }
+
+    private void dispatchGroupOp(CommandSender sender, String targetRaw, String op, String groupKindRaw, String groupId) {
+        GroupKind kind;
+        try {
+            kind = parseGroupKind(groupKindRaw);
+        } catch (IllegalArgumentException invalid) {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
+        }
+        parent.withResolvedPlayer(sender, targetRaw, resolved ->
+                executeGroupOp(sender, resolved.uuid(), op, kind, groupId));
     }
 
     private void executeGroupOp(CommandSender sender, UUID targetId, String op, GroupKind kind, String groupId) {
@@ -275,108 +287,106 @@ final class AdvancementAdminCommands {
         }
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminEnableDisable(String op, boolean enabled) {
-        return Commands.literal(op)
-                .then(Commands.argument("kind", tokenArgument())
-                        .suggests((_, b) -> suggestStrings(List.of("adv", "chl", "qst"), b))
-                        .then(Commands.argument("id", tokenArgument())
-                                .suggests((ctx, b) -> parent.suggestToggleIdsForKind(string(ctx, "kind"), b))
-                                .executes(ctx -> {
-                                    CommandSender sender = ctx.getSource().getSender();
-                                    TargetKind kind;
-                                    try {
-                                        kind = parseTargetKind(string(ctx, "kind"));
-                                    } catch (IllegalArgumentException invalid) {
-                                        messages.sendArgs(sender, "advancement.invalid-command");
-                                        return 0;
-                                    }
-                                    String id = string(ctx, "id");
-                                    boolean exists = switch (kind) {
-                                        case ADV -> engine.catalog().nodes().containsKey(id) || engine.catalog().tabs().containsKey(id);
-                                        case CHL -> challenges.definition(id) != null || challenges.tier(id) != null;
-                                        case QST -> quests.definition(id) != null || quests.category(id) != null || quests.pool(id) != null;
-                                    };
-                                    if (!exists) {
-                                        messages.sendArgs(sender, "advancement.unknown-node");
-                                        return 0;
-                                    }
-                                    switch (kind) {
-                                        case ADV -> engine.setEnabledOverride(id, enabled);
-                                        case CHL -> challenges.setEnabledOverride(id, enabled);
-                                        case QST -> quests.setEnabledOverride(id, enabled);
-                                    }
-                                    messages.sendArgs(sender, enabled ? "admin.toggle-enabled" : "admin.toggle-disabled",
-                                            "kind", kind.name().toLowerCase(Locale.ROOT), "id", id);
-                                    return 1;
-                                })));
+    @Sub("admin enable")
+    public void enable(
+            CommandSender sender,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-toggle-ids") Token id
+    ) {
+        executeEnableDisable(sender, kindToken.value(), id.value(), true);
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminItem() {
-        return Commands.literal("item")
-                .then(Commands.literal("save")
-                        .then(Commands.argument("id", tokenArgument())
-                                .executes(ctx -> parent.self(ctx, player -> {
-                                    String id = string(ctx, "id");
-                                    ItemStack held = player.getInventory().getItemInMainHand();
-                                    if (held.isEmpty()) {
-                                        messages.sendArgs(player, "advancement.item-empty-hand");
-                                        return;
-                                    }
-                                    ItemStack snapshot = held.clone();
-                                    savedItems.saveAsync(id, snapshot).whenComplete((_, err) -> {
-                                        if (err != null) {
-                                            host.getSLF4JLogger().warn("Failed to save item {}", id, err);
-                                            messages.sendArgs(player, "advancement.invalid-command");
-                                        } else {
-                                            messages.sendArgs(player, "advancement.item-saved", "id", SavedItems.normalize(id));
-                                        }
-                                    });
-                                }))))
-                .then(Commands.literal("remove")
-                        .then(Commands.argument("id", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(savedItems.ids(), b))
-                                .executes(ctx -> {
-                                    CommandSender sender = ctx.getSource().getSender();
-                                    String id = string(ctx, "id");
-                                    savedItems.removeAsync(id).whenComplete((removed, err) -> {
-                                        if (err != null) {
-                                            messages.sendArgs(sender, "advancement.invalid-command");
-                                        } else if (Boolean.TRUE.equals(removed)) {
-                                            messages.sendArgs(sender, "advancement.item-removed", "id", id);
-                                        } else {
-                                            messages.sendArgs(sender, "advancement.item-not-found", "id", id);
-                                        }
-                                    });
-                                    return 1;
-                                })))
-                .then(Commands.literal("list").executes(ctx -> {
-                    var ids = savedItems.ids();
-                    CommandSender sender = ctx.getSource().getSender();
-                    if (ids.isEmpty()) messages.sendArgs(sender, "advancement.saved-items-empty");
-                    else messages.sendArgs(sender, "advancement.saved-items", "items", String.join(", ", ids));
-                    return 1;
-                }));
+    @Sub("admin disable")
+    public void disable(
+            CommandSender sender,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-toggle-ids") Token id
+    ) {
+        executeEnableDisable(sender, kindToken.value(), id.value(), false);
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminReset() {
-        return Commands.literal("reset")
-                .then(Commands.argument("target", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .executes(ctx -> executeReset(ctx.getSource().getSender(), string(ctx, "target"), ""))
-                        .then(Commands.argument("tail", StringArgumentType.greedyString())
-                                .suggests((_, b) -> suggestStrings(List.of("--include-claims", "adv", "chl", "qst"), b))
-                                .executes(ctx -> executeReset(ctx.getSource().getSender(), string(ctx, "target"), string(ctx, "tail")))));
+    private void executeEnableDisable(CommandSender sender, String kindRaw, String id, boolean enabled) {
+        TargetKind kind;
+        try {
+            kind = parseTargetKind(kindRaw);
+        } catch (IllegalArgumentException invalid) {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
+        }
+        boolean exists = switch (kind) {
+            case ADV -> engine.catalog().nodes().containsKey(id) || engine.catalog().tabs().containsKey(id);
+            case CHL -> challenges.definition(id) != null || challenges.tier(id) != null;
+            case QST -> quests.definition(id) != null || quests.category(id) != null || quests.pool(id) != null;
+        };
+        if (!exists) {
+            messages.sendArgs(sender, "advancement.unknown-node");
+            return;
+        }
+        switch (kind) {
+            case ADV -> engine.setEnabledOverride(id, enabled);
+            case CHL -> challenges.setEnabledOverride(id, enabled);
+            case QST -> quests.setEnabledOverride(id, enabled);
+        }
+        messages.sendArgs(sender, enabled ? "admin.toggle-enabled" : "admin.toggle-disabled",
+                "kind", kind.name().toLowerCase(Locale.ROOT), "id", id);
     }
 
-    private int executeReset(CommandSender sender, String targetRaw, String tailRaw) {
+    @Sub("admin item save")
+    public void itemSave(CommandSender sender, @Arg("id") Token idToken) {
+        String id = idToken.value();
+        parent.self(sender, player -> {
+            ItemStack held = player.getInventory().getItemInMainHand();
+            if (held.isEmpty()) {
+                messages.sendArgs(player, "advancement.item-empty-hand");
+                return;
+            }
+            ItemStack snapshot = held.clone();
+            savedItems.saveAsync(id, snapshot).whenComplete((_, err) -> {
+                if (err != null) {
+                    host.getSLF4JLogger().warn("Failed to save item {}", id, err);
+                    messages.sendArgs(player, "advancement.invalid-command");
+                } else {
+                    messages.sendArgs(player, "advancement.item-saved", "id", SavedItems.normalize(id));
+                }
+            });
+        });
+    }
+
+    @Sub("admin item remove")
+    public void itemRemove(CommandSender sender, @Arg(value = "id", suggest = "saved-items") Token idToken) {
+        String id = idToken.value();
+        savedItems.removeAsync(id).whenComplete((removed, err) -> {
+            if (err != null) {
+                messages.sendArgs(sender, "advancement.invalid-command");
+            } else if (Boolean.TRUE.equals(removed)) {
+                messages.sendArgs(sender, "advancement.item-removed", "id", id);
+            } else {
+                messages.sendArgs(sender, "advancement.item-not-found", "id", id);
+            }
+        });
+    }
+
+    @Sub("admin item list")
+    public void itemList(CommandSender sender) {
+        var ids = savedItems.ids();
+        if (ids.isEmpty()) messages.sendArgs(sender, "advancement.saved-items-empty");
+        else messages.sendArgs(sender, "advancement.saved-items", "items", String.join(", ", ids));
+    }
+
+    @Sub("admin reset")
+    public void reset(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "tail", optional = true, greedy = true, suggest = "reset-tails") @Nullable String tailRaw
+    ) {
         ParsedResetTail tail;
         try {
             tail = parseResetTail(tailRaw);
         } catch (IllegalArgumentException invalid) {
             messages.sendArgs(sender, "advancement.invalid-command");
-            return 0;
+            return;
         }
-        return parent.withResolvedPlayer(sender, targetRaw, resolved -> {
+        parent.withResolvedPlayer(sender, target.value(), resolved -> {
             UUID id = resolved.uuid();
             if (tail.kind() == null) {
                 ResetOptions opts = tail.includeClaims() ? ResetOptions.allWithClaims() : ResetOptions.all();
@@ -416,29 +426,29 @@ final class AdvancementAdminCommands {
         });
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminResetScope() {
-        var cmd = Commands.literal("reset-scope");
-        for (ScopeType scope : List.of(ScopeType.ISLAND, ScopeType.TEAM)) {
-            cmd.then(Commands.literal(scope.name().toLowerCase(Locale.ROOT))
-                    .then(Commands.argument("subject", tokenArgument())
-                            .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                            .executes(ctx -> executeResetScope(ctx.getSource().getSender(), scope, string(ctx, "subject"), ""))
-                            .then(Commands.argument("tail", StringArgumentType.greedyString())
-                                    .suggests((_, b) -> suggestStrings(List.of("adv", "chl", "qst", "--include-claims"), b))
-                                    .executes(ctx -> executeResetScope(ctx.getSource().getSender(), scope, string(ctx, "subject"), string(ctx, "tail"))))));
+    @Sub("admin reset-scope")
+    public void resetScope(
+            CommandSender sender,
+            @Arg(value = "scope", suggest = "scope-types") Token scopeToken,
+            @Arg(value = "subject", suggest = "players") Token subject,
+            @Arg(value = "tail", optional = true, greedy = true, suggest = "reset-tails") @Nullable String tailRaw
+    ) {
+        ScopeType scope;
+        String norm = scopeToken.value().trim().toLowerCase(Locale.ROOT);
+        if ("island".equals(norm)) scope = ScopeType.ISLAND;
+        else if ("team".equals(norm)) scope = ScopeType.TEAM;
+        else {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
         }
-        return cmd;
-    }
-
-    private int executeResetScope(CommandSender sender, ScopeType scope, String subject, String tailRaw) {
         ParsedResetTail tail;
         try {
             tail = parseResetTail(tailRaw);
         } catch (IllegalArgumentException invalid) {
             messages.sendArgs(sender, "advancement.invalid-command");
-            return 0;
+            return;
         }
-        parent.resolveScopeKeyAsync(scope, subject).whenComplete((scopeKey, err) -> {
+        parent.resolveScopeKeyAsync(scope, subject.value()).whenComplete((scopeKey, err) -> {
             if (err != null || scopeKey == null) {
                 messages.sendArgs(sender, "advancement.invalid-command");
                 return;
@@ -468,52 +478,42 @@ final class AdvancementAdminCommands {
                 }
             });
         });
-        return 1;
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminResetClaims() {
-        return Commands.literal("reset-claims")
-                .then(Commands.argument("target", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .executes(ctx -> executeResetClaims(ctx.getSource().getSender(), string(ctx, "target"), null))
-                        .then(Commands.argument("nodeId", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(engine.catalog().nodes().keySet(), b))
-                                .executes(ctx -> executeResetClaims(ctx.getSource().getSender(), string(ctx, "target"), string(ctx, "nodeId")))));
-    }
-
-    private int executeResetClaims(CommandSender sender, String targetRaw, @Nullable String nodeId) {
-        return parent.withResolvedPlayer(sender, targetRaw, resolved -> {
-            CompletableFuture<Void> future = nodeId == null
+    @Sub("admin reset-claims")
+    public void resetClaims(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "nodeId", optional = true, suggest = "nodes") @Nullable Token nodeId
+    ) {
+        String id = nodeId == null || nodeId.value().isBlank() ? null : nodeId.value();
+        parent.withResolvedPlayer(sender, target.value(), resolved -> {
+            CompletableFuture<Void> future = id == null
                     ? CompletableFuture.allOf(
                             engine.resetClaims("PLAYER", resolved.uuid(), null),
                             engine.resetClaims("MILESTONE", resolved.uuid(), null))
-                    : engine.resetClaims("PLAYER", resolved.uuid(), nodeId);
+                    : engine.resetClaims("PLAYER", resolved.uuid(), id);
             future.whenComplete((_, err) ->
                     messages.sendArgs(sender, err == null ? "admin.claims-reset" : "advancement.invalid-command"));
         });
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminInspect() {
-        return Commands.literal("inspect")
-                .then(Commands.argument("target", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .then(Commands.argument("kind", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(List.of("adv", "chl", "qst"), b))
-                                .then(Commands.argument("id", tokenArgument())
-                                        .suggests((ctx, b) -> parent.suggestIdsForKind(string(ctx, "kind"), b))
-                                        .executes(ctx -> {
-                                            CommandSender sender = ctx.getSource().getSender();
-                                            TargetKind kind;
-                                            try {
-                                                kind = parseTargetKind(string(ctx, "kind"));
-                                            } catch (IllegalArgumentException invalid) {
-                                                messages.sendArgs(sender, "advancement.invalid-command");
-                                                return 0;
-                                            }
-                                            String id = string(ctx, "id");
-                                            return parent.withResolvedPlayer(sender, string(ctx, "target"), resolved ->
-                                                    executeInspect(sender, resolved.uuid(), kind, id));
-                                        }))));
+    @Sub("admin inspect")
+    public void inspect(
+            CommandSender sender,
+            @Arg(value = "target", suggest = "players") Token target,
+            @Arg(value = "kind", suggest = "kinds") Token kindToken,
+            @Arg(value = "id", suggest = "all-ids") Token id
+    ) {
+        TargetKind kind;
+        try {
+            kind = parseTargetKind(kindToken.value());
+        } catch (IllegalArgumentException invalid) {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
+        }
+        parent.withResolvedPlayer(sender, target.value(), resolved ->
+                executeInspect(sender, resolved.uuid(), kind, id.value()));
     }
 
     private void executeInspect(CommandSender sender, UUID targetId, TargetKind kind, String id) {
@@ -557,168 +557,121 @@ final class AdvancementAdminCommands {
         }
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminFirstClear() {
-        return Commands.literal("first-clear")
-                .then(Commands.argument("nodeId", tokenArgument())
-                        .suggests((_, b) -> suggestStrings(engine.catalog().nodes().keySet(), b))
-                        .executes(ctx -> {
-                            CommandSender sender = ctx.getSource().getSender();
-                            String nodeId = string(ctx, "nodeId");
-                            var record = engine.firstClear(nodeId);
-                            if (record.isEmpty()) {
-                                messages.sendArgs(sender, "advancement.first-clear-none", "node", nodeId);
-                            } else {
-                                var r = record.get();
-                                String formattedTime = Instant.ofEpochMilli(r.achievedAt())
-                                        .atZone(ZoneId.systemDefault()).format(FIRST_CLEAR_TIME);
-                                messages.sendArgs(sender, "advancement.first-clear-info",
-                                        "node", nodeId, "name", r.displayName(), "time", formattedTime);
-                            }
-                            return 1;
-                        })
-                        .then(Commands.literal("clear").executes(ctx -> {
-                            CommandSender sender = ctx.getSource().getSender();
-                            String nodeId = string(ctx, "nodeId");
-                            engine.clearFirstClear(nodeId).whenComplete((cleared, err) -> {
-                                if (err != null) {
-                                    messages.sendArgs(sender, "advancement.invalid-command");
-                                } else if (Boolean.TRUE.equals(cleared)) {
-                                    messages.sendArgs(sender, "advancement.first-clear-cleared", "node", nodeId);
-                                } else {
-                                    messages.sendArgs(sender, "advancement.first-clear-none", "node", nodeId);
-                                }
-                            });
-                            return 1;
-                        })));
+    @Sub("admin first-clear")
+    public void firstClear(
+            CommandSender sender,
+            @Arg(value = "nodeId", suggest = "nodes") Token nodeIdToken,
+            @Arg(value = "action", optional = true) @Nullable Token action
+    ) {
+        String nodeId = nodeIdToken.value();
+        if (action != null && "clear".equalsIgnoreCase(action.value())) {
+            engine.clearFirstClear(nodeId).whenComplete((cleared, err) -> {
+                if (err != null) {
+                    messages.sendArgs(sender, "advancement.invalid-command");
+                } else if (Boolean.TRUE.equals(cleared)) {
+                    messages.sendArgs(sender, "advancement.first-clear-cleared", "node", nodeId);
+                } else {
+                    messages.sendArgs(sender, "advancement.first-clear-none", "node", nodeId);
+                }
+            });
+            return;
+        }
+        var record = engine.firstClear(nodeId);
+        if (record.isEmpty()) {
+            messages.sendArgs(sender, "advancement.first-clear-none", "node", nodeId);
+        } else {
+            var r = record.get();
+            String formattedTime = Instant.ofEpochMilli(r.achievedAt())
+                    .atZone(ZoneId.systemDefault()).format(FIRST_CLEAR_TIME);
+            messages.sendArgs(sender, "advancement.first-clear-info",
+                    "node", nodeId, "name", r.displayName(), "time", formattedTime);
+        }
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminPool() {
-        return Commands.literal("pool")
-                .then(Commands.literal("reroll")
-                        .then(Commands.argument("poolId", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(quests.pools().stream().map(QuestService.Pool::id).toList(), b))
-                                .executes(ctx -> executePoolReroll(ctx.getSource().getSender(), string(ctx, "poolId"), "all"))
-                                .then(Commands.argument("target", tokenArgument())
-                                        .suggests((_, b) -> {
-                                            var choices = new ArrayList<String>();
-                                            choices.add("all");
-                                            for (Player p : Bukkit.getOnlinePlayers()) choices.add(p.getName());
-                                            return suggestStrings(choices, b);
-                                        })
-                                        .executes(ctx -> executePoolReroll(ctx.getSource().getSender(),
-                                                string(ctx, "poolId"), string(ctx, "target"))))));
-    }
-
-    private int executePoolReroll(CommandSender sender, String poolId, String targetRaw) {
+    @Sub("admin pool reroll")
+    public void poolReroll(
+            CommandSender sender,
+            @Arg(value = "poolId", suggest = "pools") Token poolIdToken,
+            @Arg(value = "target", optional = true, suggest = "pool-targets") @Nullable Token targetToken
+    ) {
+        String poolId = poolIdToken.value();
+        String targetRaw = targetToken == null || targetToken.value().isBlank() ? "all" : targetToken.value();
         var pool = quests.pool(poolId);
         if (pool == null) {
             messages.sendArgs(sender, "quest.denied");
-            return 0;
+            return;
         }
         if ("all".equalsIgnoreCase(targetRaw) || pool.scope() == ScopeType.SERVER) {
             boolean ok = quests.rerollPool(poolId, null);
             messages.sendArgs(sender, ok ? "quest.rerolled" : "quest.denied", "pool", poolId);
-            return ok ? 1 : 0;
+            return;
         }
-        return parent.withResolvedPlayer(sender, targetRaw, resolved -> {
+        parent.withResolvedPlayer(sender, targetRaw, resolved -> {
             Object scopeKey = parent.resolveScopeKeyForPlayer(pool.scope(), resolved.uuid());
             boolean ok = scopeKey != null && quests.rerollPool(poolId, scopeKey);
             messages.sendArgs(sender, ok ? "quest.rerolled" : "quest.denied", "pool", poolId);
         });
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminOpen() {
-        List<String> views = List.of("overview", "achievements", "challenges", "quests", "daily", "claim-box", "leaderboard");
-        return Commands.literal("open")
-                .then(Commands.argument("player", tokenArgument())
-                        .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                        .then(Commands.argument("view", tokenArgument())
-                                .suggests((_, b) -> suggestStrings(views, b))
-                                .executes(ctx -> executeAdminOpen(ctx, null))
-                                .then(Commands.argument("group", tokenArgument())
-                                        .suggests((ctx, b) -> parent.suggestGroupsForView(string(ctx, "view"), b))
-                                        .executes(ctx -> executeAdminOpen(ctx, string(ctx, "group"))))));
-    }
-
-    private int executeAdminOpen(CommandContext<CommandSourceStack> ctx, @Nullable String group) {
-        CommandSender sender = ctx.getSource().getSender();
-        Player target = Bukkit.getPlayerExact(string(ctx, "player"));
+    @Sub("admin open")
+    public void adminOpen(
+            CommandSender sender,
+            @Arg(value = "player", suggest = "players") Token playerToken,
+            @Arg(value = "view", suggest = "views") Token viewToken,
+            @Arg(value = "group", optional = true, suggest = "all-groups") @Nullable Token groupToken
+    ) {
+        Player target = Bukkit.getPlayerExact(playerToken.value());
         if (target == null) {
             messages.sendArgs(sender, "advancement.player-unavailable");
-            return 0;
+            return;
         }
-        String view = string(ctx, "view");
+        String view = viewToken.value();
+        String group = groupToken == null ? null : groupToken.value();
         scheduler.runHereOrForEntity(target, () -> ui.open(target, view, group), null);
         messages.sendArgs(sender, "admin.opened-for-player", "player", target.getName(), "view", view);
-        return 1;
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminTrigger() {
-        return Commands.literal("trigger")
-                .then(Commands.literal("emit")
-                        .then(Commands.argument("player", tokenArgument())
-                                .suggests((_, b) -> parent.suggestOnlinePlayers(b))
-                                .then(Commands.argument("rest", StringArgumentType.greedyString())
-                                        .suggests((_, b) -> suggestStrings(List.of("npc:talk", "custom:event"), b))
-                                        .executes(ctx -> {
-                                            CommandSender sender = ctx.getSource().getSender();
-                                            ParsedTriggerEmit parsed;
-                                            try {
-                                                parsed = parseTriggerEmitArgs(string(ctx, "rest"));
-                                            } catch (IllegalArgumentException invalid) {
-                                                messages.sendArgs(sender, "advancement.invalid-command");
-                                                return 0;
-                                            }
-                                            Player target = Bukkit.getPlayerExact(string(ctx, "player"));
-                                            if (target == null) {
-                                                messages.sendArgs(sender, "advancement.player-unavailable");
-                                                return 0;
-                                            }
-                                            scheduler.runHereOrForEntity(target, () -> {
-                                                ExternalSignalChannel.emit(engine.triggers().bus(), target,
-                                                        parsed.signal(), parsed.variables());
-                                                messages.sendArgs(sender, "advancement.signal-emitted", "signal", parsed.signal());
-                                            }, null);
-                                            return 1;
-                                        }))));
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminState() {
-        var state = Commands.literal("state");
-        for (String mode : List.of("get", "set", "add", "clear")) {
-            state.then(Commands.literal(mode)
-                    .then(Commands.argument("rest", StringArgumentType.greedyString())
-                            .suggests((_, builder) -> {
-                                String rem = builder.getRemaining();
-                                if (!rem.contains(" ")) {
-                                    var choices = new ArrayList<String>();
-                                    choices.add("server");
-                                    for (Player p : Bukkit.getOnlinePlayers()) {
-                                        choices.add("player:" + p.getName());
-                                        choices.add("island:" + p.getName());
-                                        choices.add("team:" + p.getName());
-                                    }
-                                    return suggestStrings(choices, builder);
-                                }
-                                return builder.buildFuture();
-                            })
-                            .executes(ctx -> executeState(ctx.getSource().getSender(), mode, string(ctx, "rest")))));
+    @Sub("admin trigger emit")
+    public void triggerEmit(
+            CommandSender sender,
+            @Arg(value = "player", suggest = "players") Token playerToken,
+            @Arg(value = "rest", greedy = true, suggest = "signals") String rest
+    ) {
+        ParsedTriggerEmit parsed;
+        try {
+            parsed = parseTriggerEmitArgs(rest);
+        } catch (IllegalArgumentException invalid) {
+            messages.sendArgs(sender, "advancement.invalid-command");
+            return;
         }
-        return state;
+        Player target = Bukkit.getPlayerExact(playerToken.value());
+        if (target == null) {
+            messages.sendArgs(sender, "advancement.player-unavailable");
+            return;
+        }
+        scheduler.runHereOrForEntity(target, () -> {
+            ExternalSignalChannel.emit(engine.triggers().bus(), target, parsed.signal(), parsed.variables());
+            messages.sendArgs(sender, "advancement.signal-emitted", "signal", parsed.signal());
+        }, null);
     }
 
-    private int executeState(CommandSender sender, String mode, String rest) {
+    @Sub("admin state")
+    public void state(
+            CommandSender sender,
+            @Arg(value = "mode", suggest = "state-modes") Token modeToken,
+            @Arg(value = "rest", greedy = true, suggest = "state-scopes") String rest
+    ) {
         var store = engine.triggers().state();
         if (store == null) {
             messages.sendArgs(sender, "advancement.state-unavailable");
-            return 0;
+            return;
         }
         ParsedStateCommand parsed;
         try {
-            parsed = parseStateArgs(mode, rest);
+            parsed = parseStateArgs(modeToken.value(), rest);
         } catch (IllegalArgumentException invalid) {
             messages.sendArgs(sender, "advancement.invalid-command");
-            return 0;
+            return;
         }
         parent.resolveScopeKeyAsync(parsed.scope().scope(), parsed.scope().rawSubject()).whenComplete((scopeKey, err) -> {
             if (err != null || scopeKey == null) {
@@ -745,36 +698,42 @@ final class AdvancementAdminCommands {
                 }
             });
         });
-        return 1;
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminValidate() {
-        return Commands.literal("validate").executes(ctx -> {
-            CommandSender sender = ctx.getSource().getSender();
-            scheduler.runAsync(() -> {
-                ValidationReport report = reloader.validateAll();
-                sendValidationReport(sender, report, false, null);
-            });
-            return 1;
+    @Sub("admin validate")
+    public void validate(CommandSender sender) {
+        scheduler.runAsync(() -> {
+            ValidationReport report = reloader.validateAll();
+            sendValidationReport(sender, report, false, null);
         });
     }
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminReload() {
-        var cmd = Commands.literal("reload")
-                .executes(ctx -> executeReload(ctx.getSource().getSender(), ReloadScope.ALL));
-        for (String name : List.of("achievements", "challenges", "quests", "items", "ui", "lang")) {
-            ReloadScope scope = ReloadScope.parse(name);
-            cmd.then(Commands.literal(name).executes(ctx -> executeReload(ctx.getSource().getSender(), scope)));
-        }
-        return cmd;
-    }
-
-    private int executeReload(CommandSender sender, ReloadScope scope) {
+    @Sub("admin reload")
+    public void reload(
+            CommandSender sender,
+            @Arg(value = "scope", optional = true, suggest = "reload-scopes") @Nullable Token scopeToken
+    ) {
+        ReloadScope scope = (scopeToken == null || scopeToken.value().isBlank())
+                ? ReloadScope.ALL
+                : ReloadScope.parse(scopeToken.value());
         scheduler.runAsync(() -> {
             ValidationReport report = reloader.reload(scope);
             sendValidationReport(sender, report, true, scope);
         });
-        return 1;
+    }
+
+    @Sub("admin schema")
+    public void schema(CommandSender sender) {
+        scheduler.runAsync(() -> {
+            try {
+                ProgressSchemaExporter.export(root);
+                messages.sendArgs(sender, "admin.schema-exported");
+            } catch (Exception error) {
+                host.getSLF4JLogger().warn("Failed to export JSON schemas", error);
+                messages.sendArgs(sender, "admin.schema-failed", "error",
+                        error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+            }
+        });
     }
 
     private void sendValidationReport(CommandSender sender, ValidationReport report, boolean isReload, @Nullable ReloadScope scope) {
@@ -792,22 +751,5 @@ final class AdvancementAdminCommands {
         for (String warning : report.warnings()) {
             messages.sendArgs(sender, "admin.diagnostic-warn", "line", warning);
         }
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdminSchema() {
-        return Commands.literal("schema").executes(ctx -> {
-            CommandSender sender = ctx.getSource().getSender();
-            scheduler.runAsync(() -> {
-                try {
-                    ProgressSchemaExporter.export(root);
-                    messages.sendArgs(sender, "admin.schema-exported");
-                } catch (Exception error) {
-                    host.getSLF4JLogger().warn("Failed to export JSON schemas", error);
-                    messages.sendArgs(sender, "admin.schema-failed", "error",
-                            error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
-                }
-            });
-            return 1;
-        });
     }
 }

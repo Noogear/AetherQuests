@@ -6,6 +6,8 @@ import com.aether.database.SqlReadSession;
 import com.aether.item.InventoryOps;
 import com.aether.quests.api.event.ClaimBoxClaimEvent;
 import com.aether.quests.api.event.ClaimBoxQueueEvent;
+import com.aether.quests.engine.schema.ClaimBoxRow;
+import com.aether.quests.engine.schema.ClaimBoxRowTable;
 import com.aether.runtime.PaperRuntime;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
@@ -194,24 +196,19 @@ final class ClaimBoxStore {
         if (!closedSupplier.getAsBoolean()) {
             ioExecutor.execute(() -> {
                 try {
-                    database.transaction(session -> session.exec("""
-                            INSERT INTO {{prg_claim_box}}
-                                (entry_id,owner_type,owner_id,recipient_uuid,source_type,source_id,
-                                 title_json,display_json,payload_json,created_at,claimed_at)
-                            VALUES (:entry,:type,:owner,:recipient,:sourceType,:sourceId,:title,:display,:payload,:created,:claimed)
-                            """)
-                            .bind("entry", entry.entryId())
-                            .bind("type", entry.ownerType().name())
-                            .bind("owner", ScopedStateStore.formatScopeKey(entry.ownerKey()))
-                            .bind("recipient", entry.recipientId().toString())
-                            .bind("sourceType", entry.sourceType())
-                            .bind("sourceId", entry.sourceId())
-                            .bind("title", entry.titleJson())
-                            .bind("display", entry.displayJson())
-                            .bind("payload", entry.payloadJson())
-                            .bind("created", entry.createdAt())
-                            .bind("claimed", entry.claimedAt())
-                            .execute());
+                    database.transaction(session -> session.repo(ClaimBoxRowTable.INSTANCE).insert(new ClaimBoxRow(
+                            entry.entryId(),
+                            entry.ownerType().name(),
+                            ScopedStateStore.formatScopeKey(entry.ownerKey()),
+                            entry.recipientId().toString(),
+                            entry.sourceType(),
+                            entry.sourceId(),
+                            entry.titleJson(),
+                            entry.displayJson(),
+                            entry.payloadJson(),
+                            entry.createdAt(),
+                            entry.claimedAt()
+                    )));
                 } catch (SQLException | RuntimeException error) {
                     LOG.warn("Failed to persist claim box entry {}", entry.entryId(), error);
                 }

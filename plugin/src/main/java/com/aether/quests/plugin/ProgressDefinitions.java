@@ -20,7 +20,9 @@ import com.aether.quests.engine.ProgressModes;
 import com.aether.trigger.action.TriggerActionLibrary;
 import com.aether.trigger.scope.ScopeType;
 import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
+import com.aether.config.diagnostic.ConfigDiagnostics;
+import com.aether.config.node.ConfigNode;
+import com.aether.config.yaml.YamlFormat;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
@@ -143,9 +145,7 @@ public final class ProgressDefinitions {
         var errors = new ArrayList<ValidationDiagnostic>();
         Map<String, Object> root;
         try (var reader = Files.newBufferedReader(configFile, StandardCharsets.UTF_8)) {
-            var yaml = new YamlConfiguration();
-            yaml.load(reader);
-            root = yaml.getValues(false);
+            root = parseYamlMap("config.yml", reader);
         } catch (Exception error) {
             errors.add(ValidationDiagnostic.error("config.yml", "", "YAML syntax error: " + error.getMessage()));
             return new ConfigLoadResult(PluginConfig.DEFAULT, errors);
@@ -623,9 +623,7 @@ public final class ProgressDefinitions {
         for (Path path : files) {
             String source = relativeSource(root, path);
             try (var reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-                var yaml = new YamlConfiguration();
-                yaml.load(reader);
-                Map<String, Object> node = yaml.getValues(false);
+                Map<String, Object> node = parseYamlMap(source, reader);
                 definitions.add(compile.apply(node));
             } catch (Exception error) {
                 errors.add(ValidationDiagnostic.error(source, "",
@@ -633,6 +631,19 @@ public final class ProgressDefinitions {
             }
         }
         return List.copyOf(definitions);
+    }
+
+    private static final YamlFormat YAML_FORMAT = YamlFormat.create();
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseYamlMap(String source, java.io.Reader reader) {
+        var diag = new ConfigDiagnostics();
+        ConfigNode.MapNode root = YAML_FORMAT.parse(source, reader, diag);
+        if (diag.hasErrors()) {
+            throw new IllegalArgumentException(diag.formatAll());
+        }
+        Object raw = root.rawValue();
+        return raw instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
     }
 
     private static boolean isYamlFile(Path path) {

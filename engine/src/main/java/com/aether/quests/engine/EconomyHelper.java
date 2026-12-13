@@ -52,11 +52,7 @@ final class EconomyHelper {
 
         private static @Nullable com.aether.economy.ledger.EconomyLedgerService resolveLedger(Plugin host) {
             var ledger = LEDGER_REF.get();
-            if (ledger != null) return ledger;
-            if (Bukkit.getServer() == null && host.getServer() != null) {
-                return host.getServer().getServicesManager().load(com.aether.economy.ledger.EconomyLedgerService.class);
-            }
-            return null;
+            return ledger != null ? ledger : AetherServices.find(host, com.aether.economy.ledger.EconomyLedgerService.class);
         }
 
         private static @Nullable com.aether.economy.ledger.CurrencySpec resolveCurrency(

@@ -2,6 +2,8 @@ package com.aether.quests.engine;
 
 import com.aether.database.AetherDatabase;
 import com.aether.database.SqlWriteSession;
+import com.aether.quests.engine.schema.PeriodPointsRow;
+import com.aether.quests.engine.schema.PeriodPointsRowTable;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
 
@@ -28,17 +30,15 @@ final class PeriodLeaderboardStore {
 
     private final AetherDatabase database;
     private final ZoneId defaultZone;
-    private final String pointsUpsert;
 
     private final ConcurrentHashMap<PointKey, PendingPoints> pendingPoints = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<LeaderboardKey, ProgressStorage.LeaderboardSnapshot> leaderboards = new ConcurrentHashMap<>();
     private final AtomicLong pointsVersion = new AtomicLong();
     private volatile long lastRefreshedPointsVersion = -1L;
 
-    PeriodLeaderboardStore(AetherDatabase database, ZoneId defaultZone, String pointsUpsert) {
+    PeriodLeaderboardStore(AetherDatabase database, ZoneId defaultZone) {
         this.database = database;
         this.defaultZone = defaultZone;
-        this.pointsUpsert = pointsUpsert;
     }
 
     void addPeriodPoints(ProgressStorage.Owner owner, String displayName, long points, long nowMillis) {
@@ -104,18 +104,19 @@ final class PeriodLeaderboardStore {
     }
 
     void writePeriodPoints(SqlWriteSession session, Map<PointKey, PendingPoints> batch) throws SQLException {
+        if (batch.isEmpty()) return;
+        var repo = session.repo(PeriodPointsRowTable.INSTANCE);
+        List<PeriodPointsRow> upserts = new ArrayList<>(batch.size());
         for (var entry : batch.entrySet()) {
             PointKey key = entry.getKey();
             PendingPoints val = entry.getValue();
-            session.exec(pointsUpsert)
-                    .bind("period", key.periodKey())
-                    .bind("type", key.owner().type().name())
-                    .bind("owner", key.owner().serializedId())
-                    .bind("display", val.displayName())
-                    .bind("points", val.delta())
-                    .bind("updated", val.updatedAt())
-                    .execute();
+            String type = key.owner().type().name();
+            String ownerId = key.owner().serializedId();
+            var existing = repo.findById(new PeriodPointsRowTable.Key(key.periodKey(), type, ownerId));
+            long nextPoints = existing.map(r -> ProgressStorageCodecs.clampAdd(r.points(), val.delta())).orElse(val.delta());
+            upserts.add(new PeriodPointsRow(key.periodKey(), type, ownerId, val.displayName(), nextPoints, val.updatedAt()));
         }
+        repo.upsertBatch(upserts);
     }
 
     void refreshLeaderboardsBlocking(long nowMillis) throws SQLException {

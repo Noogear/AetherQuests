@@ -4,6 +4,7 @@ dependencies {
         compileOnly("com.aether:aether-$module:${libs.versions.aetherLib.get()}")
         testImplementation("com.aether:aether-$module:${libs.versions.aetherLib.get()}")
     }
+    annotationProcessor(libs.aether.database.apt)
     compileOnly("com.aether:aether-economy:${libs.versions.aetherLib.get()}")
     testImplementation("com.aether:aether-economy:${libs.versions.aetherLib.get()}")
     compileOnly(libs.paper.api)

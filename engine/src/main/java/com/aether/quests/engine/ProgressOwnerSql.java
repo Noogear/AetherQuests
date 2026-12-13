@@ -13,17 +13,29 @@ import com.aether.quests.engine.ProgressStorage.PoolWriteKey;
 import com.aether.quests.engine.ProgressStorage.QuestHistoryState;
 import com.aether.quests.engine.ProgressStorage.Stamped;
 import com.aether.quests.engine.ProgressStorage.TierClaimState;
+import com.aether.quests.engine.schema.ActiveQuestRow;
+import com.aether.quests.engine.schema.ActiveQuestRowTable;
+import com.aether.quests.engine.schema.ChallengeProgressRow;
+import com.aether.quests.engine.schema.ChallengeProgressRowTable;
+import com.aether.quests.engine.schema.ChallengeTierClaimRow;
+import com.aether.quests.engine.schema.ChallengeTierClaimRowTable;
+import com.aether.quests.engine.schema.PoolAssignmentRow;
+import com.aether.quests.engine.schema.PoolAssignmentRowTable;
+import com.aether.quests.engine.schema.QuestHistoryRow;
+import com.aether.quests.engine.schema.QuestHistoryRowTable;
 import org.jetbrains.annotations.Nullable;
 
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 
 /**
- * SQL read, write-behind flush, and scope delete operations for owner progress tables,
- * extracted from {@link ProgressStorage}.
+ * APT {@code TableRepo}-driven SQL read, write-behind batch flush, and scope delete operations
+ * for owner progress tables (zero hand-written dialect SQL).
  */
 final class ProgressOwnerSql {
 
@@ -35,10 +47,7 @@ final class ProgressOwnerSql {
             Map<PoolCycleKey, PoolAssignmentState> poolAssignments
     ) {}
 
-    private final ProgressStorageSchema.SqlStatements sql;
-
-    ProgressOwnerSql(ProgressStorageSchema.SqlStatements sql) {
-        this.sql = sql;
+    ProgressOwnerSql() {
     }
 
     LoadedOwner readOwner(SqlReadSession session, Owner owner) throws SQLException {
@@ -50,43 +59,45 @@ final class ProgressOwnerSql {
         var loadedHistory = new HashMap<String, QuestHistoryState>();
         var loadedPools = new HashMap<PoolCycleKey, PoolAssignmentState>();
 
-        session.sql("""
-                SELECT challenge_id,completion_count,last_completed_at,cooldown_until,criteria_json,version
+        for (ChallengeProgressRow row : session.sql("""
+                SELECT owner_type,owner_id,challenge_id,completion_count,last_completed_at,cooldown_until,criteria_json,version
                 FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> loadedChl.put(
-                row.getString(1),
-                new ChallengeState(row.getInt(2), row.getLong(3), row.getLong(4),
-                        ProgressStorageCodecs.decodeDoubles(row.getString(5)), row.getLong(6))));
-        session.sql("""
-                SELECT tier_id,claimed_at,claimed_by
+                """).bind("type", type).bind("owner", id).list(ChallengeProgressRowTable.INSTANCE)) {
+            loadedChl.put(row.challengeId(), new ChallengeState(
+                    row.completionCount(), row.lastCompletedAt(), row.cooldownUntil(),
+                    ProgressStorageCodecs.decodeDoubles(row.criteriaJson()), row.version()));
+        }
+        for (ChallengeTierClaimRow row : session.sql("""
+                SELECT owner_type,owner_id,tier_id,claimed_at,claimed_by
                 FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> {
-            String by = row.getString(3);
-            loadedTiers.put(row.getString(1), new TierClaimState(row.getLong(2),
-                    by == null || by.isBlank() ? null : UUID.fromString(by)));
-        });
-        session.sql("""
-                SELECT quest_id,pool_instance_id,stage_index,criteria_json,started_at,expires_at,version
+                """).bind("type", type).bind("owner", id).list(ChallengeTierClaimRowTable.INSTANCE)) {
+            String by = row.claimedBy();
+            loadedTiers.put(row.tierId(), new TierClaimState(
+                    row.claimedAt(), by == null || by.isBlank() ? null : UUID.fromString(by)));
+        }
+        for (ActiveQuestRow row : session.sql("""
+                SELECT owner_type,owner_id,quest_id,pool_instance_id,stage_index,criteria_json,started_at,expires_at,version
                 FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> loadedActive.put(
-                row.getString(1),
-                new ActiveQuestState(row.getString(2), row.getInt(3),
-                        ProgressStorageCodecs.decodeDoubles(row.getString(4)),
-                        row.getLong(5), row.getLong(6), row.getLong(7))));
-        session.sql("""
-                SELECT quest_id,completion_count,last_completed_at,cooldown_until,last_status
+                """).bind("type", type).bind("owner", id).list(ActiveQuestRowTable.INSTANCE)) {
+            loadedActive.put(row.questId(), new ActiveQuestState(
+                    row.poolInstanceId(), row.stageIndex(), ProgressStorageCodecs.decodeDoubles(row.criteriaJson()),
+                    row.startedAt(), row.expiresAt(), row.version()));
+        }
+        for (QuestHistoryRow row : session.sql("""
+                SELECT owner_type,owner_id,quest_id,completion_count,last_completed_at,cooldown_until,last_status
                 FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> loadedHistory.put(
-                row.getString(1),
-                new QuestHistoryState(row.getInt(2), row.getLong(3), row.getLong(4),
-                        ProgressStorageCodecs.parseStatus(row.getString(5)))));
-        session.sql("""
-                SELECT pool_id,cycle_key,quest_ids_json,generated_at
+                """).bind("type", type).bind("owner", id).list(QuestHistoryRowTable.INSTANCE)) {
+            loadedHistory.put(row.questId(), new QuestHistoryState(
+                    row.completionCount(), row.lastCompletedAt(), row.cooldownUntil(),
+                    ProgressStorageCodecs.parseStatus(row.lastStatus())));
+        }
+        for (PoolAssignmentRow row : session.sql("""
+                SELECT pool_id,cycle_key,owner_type,owner_id,quest_ids_json,generated_at
                 FROM {{qst_pool_assignment}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> {
-            var decoded = ProgressStorageCodecs.decodePoolJson(row.getString(3), row.getLong(4));
-            loadedPools.put(new PoolCycleKey(row.getString(1), row.getString(2)), decoded);
-        });
+                """).bind("type", type).bind("owner", id).list(PoolAssignmentRowTable.INSTANCE)) {
+            loadedPools.put(new PoolCycleKey(row.poolId(), row.cycleKey()),
+                    ProgressStorageCodecs.decodePoolJson(row.questIdsJson(), row.generatedAt()));
+        }
 
         return new LoadedOwner(loadedChl, loadedTiers, loadedActive, loadedHistory, loadedPools);
     }
@@ -100,8 +111,8 @@ final class ProgressOwnerSql {
             session.exec("DELETE FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner")
                     .bind("type", type).bind("owner", id).execute();
         } else {
-            session.exec("DELETE FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner AND challenge_id=:id")
-                    .bind("type", type).bind("owner", id).bind("id", challengeId).execute();
+            session.repo(ChallengeProgressRowTable.INSTANCE)
+                    .deleteById(new ChallengeProgressRowTable.Key(type, id, challengeId));
         }
     }
 
@@ -116,10 +127,10 @@ final class ProgressOwnerSql {
             session.exec("DELETE FROM {{qst_pool_assignment}} WHERE owner_type=:type AND owner_id=:owner")
                     .bind("type", type).bind("owner", id).execute();
         } else {
-            session.exec("DELETE FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                    .bind("type", type).bind("owner", id).bind("id", questId).execute();
-            session.exec("DELETE FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                    .bind("type", type).bind("owner", id).bind("id", questId).execute();
+            session.repo(ActiveQuestRowTable.INSTANCE)
+                    .deleteById(new ActiveQuestRowTable.Key(type, id, questId));
+            session.repo(QuestHistoryRowTable.INSTANCE)
+                    .deleteById(new QuestHistoryRowTable.Key(type, id, questId));
         }
     }
 
@@ -142,148 +153,124 @@ final class ProgressOwnerSql {
 
     void writeChallenges(SqlWriteSession session, Map<EntryKey, Stamped<ChallengeState>> batch,
                          Function<Owner, @Nullable OwnerBucket> bucketLookup) throws SQLException {
+        List<ChallengeProgressRow> upserts = new ArrayList<>();
+        List<ChallengeProgressRowTable.Key> deletes = new ArrayList<>();
         for (var entry : batch.entrySet()) {
             EntryKey key = entry.getKey();
             Stamped<ChallengeState> stamped = entry.getValue();
             OwnerBucket b = bucketLookup.apply(key.owner());
             if (b != null && stamped.seq() <= b.challengeResetSeq) continue;
+            String type = key.owner().type().name();
+            String ownerId = key.owner().serializedId();
             ChallengeState val = stamped.value();
             if (val == null) {
-                session.exec("DELETE FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner AND challenge_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
+                deletes.add(new ChallengeProgressRowTable.Key(type, ownerId, key.id()));
             } else {
-                session.exec(sql.chlUpsert())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("count", val.completionCount())
-                        .bind("lastCompleted", val.lastCompletedAt())
-                        .bind("cooldown", val.cooldownUntil())
-                        .bind("criteria", ProgressStorageCodecs.encodeDoubles(val.criteria()))
-                        .bind("version", val.version())
-                        .execute();
+                upserts.add(new ChallengeProgressRow(type, ownerId, key.id(),
+                        val.completionCount(), val.lastCompletedAt(), val.cooldownUntil(),
+                        ProgressStorageCodecs.encodeDoubles(val.criteria()), val.version()));
             }
         }
+        var repo = session.repo(ChallengeProgressRowTable.INSTANCE);
+        if (!deletes.isEmpty()) repo.deleteBatchByIds(deletes);
+        if (!upserts.isEmpty()) repo.upsertBatch(upserts);
     }
 
     void writeTierClaims(SqlWriteSession session, Map<EntryKey, Stamped<TierClaimState>> batch,
                          Function<Owner, @Nullable OwnerBucket> bucketLookup) throws SQLException {
+        List<ChallengeTierClaimRow> inserts = new ArrayList<>();
+        List<ChallengeTierClaimRowTable.Key> deletes = new ArrayList<>();
         for (var entry : batch.entrySet()) {
             EntryKey key = entry.getKey();
             Stamped<TierClaimState> stamped = entry.getValue();
             OwnerBucket b = bucketLookup.apply(key.owner());
             if (b != null && stamped.seq() <= b.challengeResetSeq) continue;
+            String type = key.owner().type().name();
+            String ownerId = key.owner().serializedId();
             TierClaimState val = stamped.value();
             if (val == null) {
-                session.exec("DELETE FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner AND tier_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
+                deletes.add(new ChallengeTierClaimRowTable.Key(type, ownerId, key.id()));
             } else {
-                session.exec(sql.tierInsertIgnore() + """
-                         INTO {{chl_tier_claims}} (owner_type,owner_id,tier_id,claimed_at,claimed_by)
-                         VALUES (:type,:owner,:id,:at,:by)
-                        """)
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("at", val.claimedAt())
-                        .bind("by", val.claimedBy() == null ? null : val.claimedBy().toString())
-                        .execute();
+                inserts.add(new ChallengeTierClaimRow(type, ownerId, key.id(),
+                        val.claimedAt(), val.claimedBy() == null ? null : val.claimedBy().toString()));
             }
         }
+        var repo = session.repo(ChallengeTierClaimRowTable.INSTANCE);
+        if (!deletes.isEmpty()) repo.deleteBatchByIds(deletes);
+        if (!inserts.isEmpty()) repo.insertIgnoreBatch(inserts);
     }
 
     void writeActiveQuests(SqlWriteSession session, Map<EntryKey, Stamped<ActiveQuestState>> batch,
                            Function<Owner, @Nullable OwnerBucket> bucketLookup) throws SQLException {
+        List<ActiveQuestRow> upserts = new ArrayList<>();
+        List<ActiveQuestRowTable.Key> deletes = new ArrayList<>();
         for (var entry : batch.entrySet()) {
             EntryKey key = entry.getKey();
             Stamped<ActiveQuestState> stamped = entry.getValue();
             OwnerBucket b = bucketLookup.apply(key.owner());
             if (b != null && stamped.seq() <= b.questResetSeq) continue;
+            String type = key.owner().type().name();
+            String ownerId = key.owner().serializedId();
             ActiveQuestState val = stamped.value();
             if (val == null) {
-                session.exec("DELETE FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
+                deletes.add(new ActiveQuestRowTable.Key(type, ownerId, key.id()));
             } else {
-                session.exec(sql.qstActiveUpsert())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("poolInstance", val.poolInstanceId())
-                        .bind("stage", val.stageIndex())
-                        .bind("criteria", ProgressStorageCodecs.encodeDoubles(val.criteria()))
-                        .bind("started", val.startedAt())
-                        .bind("expires", val.expiresAt())
-                        .bind("version", val.version())
-                        .execute();
+                upserts.add(new ActiveQuestRow(type, ownerId, key.id(),
+                        val.poolInstanceId(), val.stageIndex(),
+                        ProgressStorageCodecs.encodeDoubles(val.criteria()),
+                        val.startedAt(), val.expiresAt(), val.version()));
             }
         }
+        var repo = session.repo(ActiveQuestRowTable.INSTANCE);
+        if (!deletes.isEmpty()) repo.deleteBatchByIds(deletes);
+        if (!upserts.isEmpty()) repo.upsertBatch(upserts);
     }
 
     void writeQuestHistory(SqlWriteSession session, Map<EntryKey, Stamped<QuestHistoryState>> batch,
                            Function<Owner, @Nullable OwnerBucket> bucketLookup) throws SQLException {
+        List<QuestHistoryRow> upserts = new ArrayList<>();
+        List<QuestHistoryRowTable.Key> deletes = new ArrayList<>();
         for (var entry : batch.entrySet()) {
             EntryKey key = entry.getKey();
             Stamped<QuestHistoryState> stamped = entry.getValue();
             OwnerBucket b = bucketLookup.apply(key.owner());
             if (b != null && stamped.seq() <= b.questResetSeq) continue;
+            String type = key.owner().type().name();
+            String ownerId = key.owner().serializedId();
             QuestHistoryState val = stamped.value();
             if (val == null) {
-                session.exec("DELETE FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
+                deletes.add(new QuestHistoryRowTable.Key(type, ownerId, key.id()));
             } else {
-                session.exec(sql.qstHistoryUpsert())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("count", val.completionCount())
-                        .bind("lastCompleted", val.lastCompletedAt())
-                        .bind("cooldown", val.cooldownUntil())
-                        .bind("status", val.lastStatus().name())
-                        .execute();
+                upserts.add(new QuestHistoryRow(type, ownerId, key.id(),
+                        val.completionCount(), val.lastCompletedAt(), val.cooldownUntil(), val.lastStatus().name()));
             }
         }
+        var repo = session.repo(QuestHistoryRowTable.INSTANCE);
+        if (!deletes.isEmpty()) repo.deleteBatchByIds(deletes);
+        if (!upserts.isEmpty()) repo.upsertBatch(upserts);
     }
 
     void writePoolAssignments(SqlWriteSession session, Map<PoolWriteKey, Stamped<PoolAssignmentState>> batch,
                               Function<Owner, @Nullable OwnerBucket> bucketLookup) throws SQLException {
+        List<PoolAssignmentRow> upserts = new ArrayList<>();
+        List<PoolAssignmentRowTable.Key> deletes = new ArrayList<>();
         for (var entry : batch.entrySet()) {
             PoolWriteKey key = entry.getKey();
             Stamped<PoolAssignmentState> stamped = entry.getValue();
             OwnerBucket b = bucketLookup.apply(key.owner());
             if (b != null && stamped.seq() <= b.questResetSeq) continue;
+            String type = key.owner().type().name();
+            String ownerId = key.owner().serializedId();
             PoolAssignmentState val = stamped.value();
             if (val == null) {
-                session.exec("""
-                        DELETE FROM {{qst_pool_assignment}}
-                        WHERE pool_id=:pool AND cycle_key=:cycle AND owner_type=:type AND owner_id=:owner
-                        """)
-                        .bind("pool", key.poolId())
-                        .bind("cycle", key.cycleKey())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .execute();
+                deletes.add(new PoolAssignmentRowTable.Key(key.poolId(), key.cycleKey(), type, ownerId));
             } else {
-                session.exec(sql.poolUpsert())
-                        .bind("pool", key.poolId())
-                        .bind("cycle", key.cycleKey())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("quests", ProgressStorageCodecs.encodePoolJson(val))
-                        .bind("generated", val.generatedAt())
-                        .execute();
+                upserts.add(new PoolAssignmentRow(key.poolId(), key.cycleKey(), type, ownerId,
+                        ProgressStorageCodecs.encodePoolJson(val), val.generatedAt()));
             }
         }
+        var repo = session.repo(PoolAssignmentRowTable.INSTANCE);
+        if (!deletes.isEmpty()) repo.deleteBatchByIds(deletes);
+        if (!upserts.isEmpty()) repo.upsertBatch(upserts);
     }
 }

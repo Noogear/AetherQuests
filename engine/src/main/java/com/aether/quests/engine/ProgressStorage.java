@@ -274,10 +274,9 @@ public final class ProgressStorage implements AutoCloseable {
             return t;
         });
 
-        var statements = ProgressStorageSchema.statementsFor(database.dialect());
-        this.ownerSql = new ProgressOwnerSql(statements);
+        this.ownerSql = new ProgressOwnerSql();
         this.claimBox = new ClaimBoxStore(database, itemCodec, ioExecutor, this::lock, () -> closed);
-        this.leaderboardStore = new PeriodLeaderboardStore(database, defaultZone, statements.pointsUpsert());
+        this.leaderboardStore = new PeriodLeaderboardStore(database, defaultZone);
 
         ProgressStorageSchema.migrate(database);
     }

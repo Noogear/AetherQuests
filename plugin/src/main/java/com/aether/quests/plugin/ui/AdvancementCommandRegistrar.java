@@ -1,50 +1,39 @@
 package com.aether.quests.plugin.ui;
 
 import com.aether.advancement.AdvancementEngine;
-import com.aether.advancement.model.ResetOptions;
+import com.aether.command.AetherCommands;
+import com.aether.command.annotation.Arg;
+import com.aether.command.annotation.Sub;
+import com.aether.command.argument.ArgumentTypeAdapter;
+import com.aether.command.argument.SuggestionSource;
 import com.aether.config.paper.MessageBundle;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.ProgressUiOpener;
 import com.aether.quests.api.QuestService;
-import com.aether.quests.api.ValidationReport;
 import com.aether.quests.engine.ProgressModes;
 import com.aether.quests.engine.ProgressStorage.Period;
 import com.aether.quests.plugin.ProgressReloader;
-import com.aether.quests.plugin.ReloadScope;
 import com.aether.quests.plugin.SavedItems;
+import com.aether.runtime.PlayerIdentityCache;
 import com.aether.runtime.scheduler.AetherScheduler;
-import com.aether.text.TagArgs;
 import com.aether.trigger.action.TriggerActionLibrary;
-import com.aether.trigger.builtin.ExternalSignalChannel;
 import com.aether.trigger.scope.ScopeRegistry;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
-import com.mojang.brigadier.builder.LiteralArgumentBuilder;
-import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
-import com.mojang.brigadier.suggestion.Suggestions;
-import com.mojang.brigadier.suggestion.SuggestionsBuilder;
-import io.papermc.paper.command.brigadier.CommandSourceStack;
-import io.papermc.paper.command.brigadier.Commands;
 import io.papermc.paper.command.brigadier.argument.CustomArgumentType;
-import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.jetbrains.annotations.Nullable;
 
 import java.nio.file.Path;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -53,8 +42,11 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
+/**
+ * Declarative {@link AetherCommands} registration for {@code /aq} and configured aliases.
+ */
 public final class AdvancementCommandRegistrar {
-    private static final DateTimeFormatter FIRST_CLEAR_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final String OWNER = "aetherquests";
     private static final String SIGNAL_REGEX = "[a-zA-Z0-9_.:/-]{1,96}";
 
     // ---------- Pure Parser Models (unit-tested in CommandArgumentTest) ----------
@@ -63,6 +55,7 @@ public final class AdvancementCommandRegistrar {
     enum GroupKind { TAB, TIER, CATEGORY }
     enum PinKind { CLEAR, ADV, CHL, QST, ADV_IMPLICIT }
 
+    record Token(String value) {}
     record ParsedPinRef(PinKind kind, String id) {}
     record ParsedSetAdd(@Nullable Integer objectiveIndex, double amount) {}
     record ParsedResetTail(@Nullable TargetKind kind, @Nullable String id, boolean includeClaims) {}
@@ -77,8 +70,7 @@ public final class AdvancementCommandRegistrar {
     private final AchievementUiHost ui;
     private final MessageBundle messages;
     private final AetherScheduler scheduler;
-    private final Path root;
-    private final SavedItems savedItems;
+    private final PlayerIdentityCache identityCache;
     private final ChallengeService challenges;
     private final QuestService quests;
     private final ProgressModes modes;
@@ -97,28 +89,272 @@ public final class AdvancementCommandRegistrar {
         this.host = Objects.requireNonNull(host, "host");
         this.engine = Objects.requireNonNull(engine, "engine");
         this.ui = Objects.requireNonNull(ui, "ui");
-        this.root = Objects.requireNonNull(root, "root");
-        this.savedItems = Objects.requireNonNull(savedItems, "savedItems");
         this.modes = Objects.requireNonNull(modes, "modes");
         this.challenges = modes.challenges();
         this.quests = modes.quests();
         this.reloader = Objects.requireNonNull(reloader, "reloader");
         this.messages = Objects.requireNonNull(engine.messages(), "messages");
         this.scheduler = new AetherScheduler(host);
+        this.identityCache = PlayerIdentityCache.sharedOrLocal(host);
         this.adminCommands = new AdvancementAdminCommands(
                 this, host, engine, ui, messages, scheduler, root, savedItems, challenges, quests, reloader);
     }
 
     public void register() {
-        host.getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> {
-            event.registrar().register(buildRoot("aq").build());
-            for (String alias : reloader.currentConfig().aliases()) {
-                String clean = alias == null ? "" : alias.trim().toLowerCase(Locale.ROOT);
-                if (clean.matches("[a-z0-9_-]+") && !clean.equals("aq")) {
-                    event.registrar().register(buildRoot(clean).build());
+        List<String> aliases = new ArrayList<>();
+        for (String alias : reloader.currentConfig().aliases()) {
+            String clean = alias == null ? "" : alias.trim().toLowerCase(Locale.ROOT);
+            if (clean.matches("[a-z0-9_-]+") && !clean.equals("aq")) {
+                aliases.add(clean);
+            }
+        }
+        AetherCommands commands = AetherCommands.create(host);
+        commands.types().register(Token.class, ArgumentTypeAdapter.nativeType(
+                tokenArgument(),
+                (ctx, name) -> new Token(ctx.getArgument(name, String.class)),
+                null
+        ));
+        registerSuggesters(commands);
+        commands.defineRootSlot("aq", "aq", aliases, "AetherQuests progress commands", null, false, 8, OWNER, Map.of());
+        commands.attachToSlot("aq", OWNER, new PlayerCommands());
+        commands.attachToSlot("aq", OWNER, adminCommands);
+        commands.attachToLifecycle();
+    }
+
+    private void registerSuggesters(AetherCommands commands) {
+        commands.registerSuggester(OWNER, "players", SuggestionSource.strings(_ ->
+                Bukkit.getOnlinePlayers().stream().map(Player::getName).toList()));
+        commands.registerSuggester(OWNER, "views", SuggestionSource.staticStrings(
+                "overview", "achievements", "challenges", "quests", "daily", "claim-box", "leaderboard"));
+        commands.registerSuggester(OWNER, "challenges", SuggestionSource.strings(_ ->
+                challenges.definitions().stream().map(ChallengeService.Definition::id).toList()));
+        commands.registerSuggester(OWNER, "submit-times", SuggestionSource.staticStrings("1", "5", "10", "max"));
+        commands.registerSuggester(OWNER, "quests", SuggestionSource.strings(_ ->
+                quests.definitions().stream().map(QuestService.Definition::id).toList()));
+        commands.registerSuggester(OWNER, "pin-refs", SuggestionSource.strings(_ -> {
+            var choices = new ArrayList<String>();
+            choices.add("clear");
+            for (String id : engine.catalog().nodes().keySet()) choices.add("adv:" + id);
+            for (var def : challenges.definitions()) choices.add("chl:" + def.id());
+            for (var def : quests.definitions()) choices.add("qst:" + def.id());
+            return choices;
+        }));
+        commands.registerSuggester(OWNER, "periods", SuggestionSource.staticStrings("all", "week", "month"));
+        commands.registerSuggester(OWNER, "top-scopes", SuggestionSource.staticStrings("player", "island"));
+        commands.registerSuggester(OWNER, "kinds", SuggestionSource.staticStrings("adv", "chl", "qst"));
+        commands.registerSuggester(OWNER, "group-kinds", SuggestionSource.staticStrings("tab", "tier", "category"));
+        commands.registerSuggester(OWNER, "nodes", SuggestionSource.strings(_ -> engine.catalog().nodes().keySet()));
+        commands.registerSuggester(OWNER, "all-ids", SuggestionSource.strings(_ -> {
+            var out = new ArrayList<String>();
+            out.addAll(engine.catalog().nodes().keySet());
+            challenges.definitions().forEach(d -> out.add(d.id()));
+            quests.definitions().forEach(d -> out.add(d.id()));
+            return out;
+        }));
+        commands.registerSuggester(OWNER, "all-toggle-ids", SuggestionSource.strings(_ -> {
+            var out = new ArrayList<String>();
+            out.addAll(engine.catalog().nodes().keySet());
+            out.addAll(engine.catalog().tabs().keySet());
+            challenges.definitions().forEach(d -> out.add(d.id()));
+            challenges.tiers().forEach(t -> out.add(t.id()));
+            quests.definitions().forEach(d -> out.add(d.id()));
+            quests.categories().forEach(c -> out.add(c.id()));
+            quests.pools().forEach(p -> out.add(p.id()));
+            return out;
+        }));
+        commands.registerSuggester(OWNER, "all-groups", SuggestionSource.strings(_ -> {
+            var out = new ArrayList<String>();
+            out.addAll(engine.catalog().tabs().keySet());
+            challenges.tiers().forEach(t -> out.add(t.id()));
+            quests.categories().forEach(c -> out.add(c.id()));
+            quests.pools().forEach(p -> out.add(p.id()));
+            return out;
+        }));
+        commands.registerSuggester(OWNER, "pools", SuggestionSource.strings(_ ->
+                quests.pools().stream().map(QuestService.Pool::id).toList()));
+        commands.registerSuggester(OWNER, "pool-targets", SuggestionSource.strings(_ -> {
+            var choices = new ArrayList<String>();
+            choices.add("all");
+            for (Player p : Bukkit.getOnlinePlayers()) choices.add(p.getName());
+            return choices;
+        }));
+        commands.registerSuggester(OWNER, "saved-items", SuggestionSource.strings(_ -> adminCommands.savedItemIds()));
+        commands.registerSuggester(OWNER, "reset-tails", SuggestionSource.staticStrings("--include-claims", "adv", "chl", "qst"));
+        commands.registerSuggester(OWNER, "scope-types", SuggestionSource.staticStrings("island", "team"));
+        commands.registerSuggester(OWNER, "signals", SuggestionSource.staticStrings("npc:talk", "custom:event"));
+        commands.registerSuggester(OWNER, "state-modes", SuggestionSource.staticStrings("get", "set", "add", "clear"));
+        commands.registerSuggester(OWNER, "state-scopes", SuggestionSource.strings(_ -> {
+            var choices = new ArrayList<String>();
+            choices.add("server");
+            for (Player p : Bukkit.getOnlinePlayers()) {
+                choices.add("player:" + p.getName());
+                choices.add("island:" + p.getName());
+                choices.add("team:" + p.getName());
+            }
+            return choices;
+        }));
+        commands.registerSuggester(OWNER, "reload-scopes", SuggestionSource.staticStrings(
+                "all", "achievements", "challenges", "quests", "items", "ui", "lang"));
+    }
+
+    public final class PlayerCommands {
+        @Sub("")
+        public void root(CommandSender sender) {
+            self(sender, ui::open);
+        }
+
+        @Sub("open")
+        public void open(
+                CommandSender sender,
+                @Arg(value = "view", optional = true, suggest = "views") @Nullable Token view,
+                @Arg(value = "group", optional = true, suggest = "all-groups") @Nullable Token group
+        ) {
+            if (view == null || view.value().isBlank()) {
+                self(sender, ui::open);
+                return;
+            }
+            self(sender, player -> ui.open(player, view.value().toLowerCase(Locale.ROOT), group == null ? null : group.value()));
+        }
+
+        @Sub("claim-all")
+        public void claimAll(CommandSender sender) {
+            self(sender, ui::claimAllCombined);
+        }
+
+        @Sub("submit")
+        public void submit(
+                CommandSender sender,
+                @Arg(value = "id", suggest = "challenges") Token id,
+                @Arg(value = "times", optional = true, suggest = "submit-times") @Nullable Token timesToken
+        ) {
+            int times = 1;
+            if (timesToken != null && !timesToken.value().isBlank()) {
+                String raw = timesToken.value().trim();
+                if ("max".equalsIgnoreCase(raw)) {
+                    times = 0;
+                } else {
+                    try {
+                        times = Integer.parseInt(raw);
+                        if (times < 1) throw new NumberFormatException();
+                    } catch (NumberFormatException error) {
+                        messages.sendArgs(sender, "advancement.invalid-command");
+                        return;
+                    }
                 }
             }
-        });
+            int finalTimes = times;
+            self(sender, player -> ui.sendChallengeSubmitFeedback(player, challenges.submit(player, id.value(), finalTimes)));
+        }
+
+        @Sub("quest start")
+        public void questStart(CommandSender sender, @Arg(value = "id", suggest = "quests") Token id) {
+            self(sender, player -> {
+                boolean ok = quests.start(player, id.value());
+                messages.sendArgs(player, ok ? "quest.started" : "quest.denied");
+            });
+        }
+
+        @Sub("quest cancel")
+        public void questCancel(CommandSender sender, @Arg(value = "id", suggest = "quests") Token id) {
+            self(sender, player -> {
+                boolean ok = quests.cancel(player, id.value());
+                messages.sendArgs(player, ok ? "quest.cancelled" : "quest.denied");
+            });
+        }
+
+        @Sub("pin")
+        public void pin(CommandSender sender, @Arg(value = "ref", greedy = true, suggest = "pin-refs") String ref) {
+            self(sender, player -> {
+                ParsedPinRef parsed;
+                try {
+                    parsed = parsePinRef(ref);
+                } catch (IllegalArgumentException invalid) {
+                    messages.sendArgs(player, "advancement.invalid-command");
+                    return;
+                }
+                switch (parsed.kind()) {
+                    case CLEAR -> {
+                        engine.setPinnedRef(player, null);
+                        messages.sendArgs(player, "advancement.unpinned");
+                    }
+                    case ADV, ADV_IMPLICIT -> {
+                        boolean ok = engine.catalog().nodes().containsKey(parsed.id())
+                                && engine.setPinnedRef(player, "adv:" + parsed.id());
+                        messages.sendArgs(player, ok ? "advancement.pinned" : "advancement.unknown-node");
+                    }
+                    case CHL -> {
+                        boolean ok = challenges.definition(parsed.id()) != null
+                                && engine.setPinnedRef(player, "chl:" + parsed.id());
+                        messages.sendArgs(player, ok ? "advancement.pinned" : "challenge.unknown");
+                    }
+                    case QST -> {
+                        boolean ok = quests.definition(parsed.id()) != null
+                                && engine.setPinnedRef(player, "qst:" + parsed.id());
+                        messages.sendArgs(player, ok ? "advancement.pinned" : "quest.unknown");
+                    }
+                }
+            });
+        }
+
+        @Sub("toggle toast")
+        public void toggleToast(CommandSender sender) {
+            self(sender, player -> {
+                boolean muted = engine.setToastMuted(player, !engine.isToastMuted(player.getUniqueId()));
+                messages.sendArgs(player, muted ? "advancement.toast-muted" : "advancement.toast-enabled");
+            });
+        }
+
+        @Sub("toggle hud")
+        public void toggleHud(CommandSender sender) {
+            self(sender, player -> {
+                boolean muted = !modes.isHudMuted(player.getUniqueId());
+                modes.setHudMuted(player, muted);
+                messages.sendArgs(player, muted ? "hud.muted" : "hud.enabled");
+            });
+        }
+
+        @Sub("top")
+        public void top(
+                CommandSender sender,
+                @Arg(value = "period", optional = true, suggest = "periods") @Nullable Token periodToken,
+                @Arg(value = "scope", optional = true, suggest = "top-scopes") @Nullable Token scopeToken
+        ) {
+            if (periodToken == null || periodToken.value().isBlank()) {
+                if (sender instanceof Player player) {
+                    scheduler.runHereOrForEntity(player, () -> ui.openTop(player), null);
+                    return;
+                }
+                printRanking(sender, Period.ALL, ScopeType.PLAYER);
+                return;
+            }
+            Period period;
+            try {
+                period = Period.valueOf(periodToken.value().trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException invalid) {
+                messages.sendArgs(sender, "advancement.invalid-command");
+                return;
+            }
+            ScopeType scope = ScopeType.PLAYER;
+            if (scopeToken != null && !scopeToken.value().isBlank()) {
+                String rawScope = scopeToken.value().trim().toLowerCase(Locale.ROOT);
+                if ("island".equals(rawScope)) scope = ScopeType.ISLAND;
+                else if ("player".equals(rawScope)) scope = ScopeType.PLAYER;
+                else {
+                    messages.sendArgs(sender, "advancement.invalid-command");
+                    return;
+                }
+            }
+            printRanking(sender, period, scope);
+        }
+
+        @Sub("stats")
+        public void stats(CommandSender sender, @Arg(value = "player", optional = true, suggest = "players") @Nullable Token target) {
+            if (target == null || target.value().isBlank()) {
+                self(sender, player -> sendStats(player, player.getUniqueId(), player.getName()));
+                return;
+            }
+            withResolvedPlayer(sender, target.value(), resolved -> sendStats(sender, resolved.uuid(), resolved.name()));
+        }
     }
 
     // ---------- Pure Static Parsers (Package-Private for Tests) ----------
@@ -361,167 +597,16 @@ public final class AdvancementCommandRegistrar {
         return value;
     }
 
-    // ---------- Command Tree Construction ----------
+    // ---------- Ranking & Stats ----------
 
-    private LiteralArgumentBuilder<CommandSourceStack> buildRoot(String label) {
-        return Commands.literal(label)
-                .executes(ctx -> self(ctx, ui::open))
-                .then(buildOpen())
-                .then(Commands.literal("claim-all").executes(ctx -> self(ctx, ui::claimAllCombined)))
-                .then(buildSubmit())
-                .then(buildQuest())
-                .then(buildPin())
-                .then(buildToggle())
-                .then(buildTop())
-                .then(buildStats())
-                .then(buildAdmin());
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildOpen() {
-        var open = Commands.literal("open").executes(ctx -> self(ctx, ui::open));
-        List<String> views = List.of("overview", "achievements", "challenges", "quests", "daily", "claim-box", "leaderboard");
-        for (String view : views) {
-            var viewNode = Commands.literal(view)
-                    .executes(ctx -> self(ctx, player -> ui.open(player, view, null)));
-            if (view.equals("achievements") || view.equals("challenges") || view.equals("quests") || view.equals("daily")) {
-                viewNode.then(Commands.argument("group", tokenArgument())
-                        .suggests((_, builder) -> suggestGroupsForView(view, builder))
-                        .executes(ctx -> self(ctx, player -> ui.open(player, view, string(ctx, "group")))));
-            }
-            open.then(viewNode);
-        }
-        return open;
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildSubmit() {
-        return Commands.literal("submit")
-                .then(Commands.argument("id", tokenArgument())
-                        .suggests((_, builder) -> suggestStrings(
-                                challenges.definitions().stream().map(ChallengeService.Definition::id).toList(), builder))
-                        .executes(ctx -> executeSubmit(ctx, 1))
-                        .then(Commands.argument("times", tokenArgument())
-                                .suggests((_, builder) -> suggestStrings(List.of("1", "5", "10", "max"), builder))
-                                .executes(ctx -> {
-                                    String raw = string(ctx, "times").trim();
-                                    if ("max".equalsIgnoreCase(raw)) return executeSubmit(ctx, 0);
-                                    try {
-                                        int count = Integer.parseInt(raw);
-                                        if (count < 1) throw new NumberFormatException();
-                                        return executeSubmit(ctx, count);
-                                    } catch (NumberFormatException error) {
-                                        messages.sendArgs(ctx.getSource().getSender(), "advancement.invalid-command");
-                                        return 0;
-                                    }
-                                })));
-    }
-
-    private int executeSubmit(CommandContext<CommandSourceStack> ctx, int times) {
-        String id = string(ctx, "id");
-        return self(ctx, player -> ui.sendChallengeSubmitFeedback(player, challenges.submit(player, id, times)));
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildQuest() {
-        var suggestQuests = (com.mojang.brigadier.suggestion.SuggestionProvider<CommandSourceStack>) (_, builder) ->
-                suggestStrings(quests.definitions().stream().map(QuestService.Definition::id).toList(), builder);
-        return Commands.literal("quest")
-                .then(Commands.literal("start")
-                        .then(Commands.argument("id", tokenArgument()).suggests(suggestQuests)
-                                .executes(ctx -> self(ctx, player -> {
-                                    boolean ok = quests.start(player, string(ctx, "id"));
-                                    messages.sendArgs(player, ok ? "quest.started" : "quest.denied");
-                                }))))
-                .then(Commands.literal("cancel")
-                        .then(Commands.argument("id", tokenArgument()).suggests(suggestQuests)
-                                .executes(ctx -> self(ctx, player -> {
-                                    boolean ok = quests.cancel(player, string(ctx, "id"));
-                                    messages.sendArgs(player, ok ? "quest.cancelled" : "quest.denied");
-                                }))));
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildPin() {
-        return Commands.literal("pin")
-                .then(Commands.argument("ref", StringArgumentType.greedyString())
-                        .suggests((_, builder) -> {
-                            var choices = new ArrayList<String>();
-                            choices.add("clear");
-                            for (String id : engine.catalog().nodes().keySet()) choices.add("adv:" + id);
-                            for (var def : challenges.definitions()) choices.add("chl:" + def.id());
-                            for (var def : quests.definitions()) choices.add("qst:" + def.id());
-                            return suggestStrings(choices, builder);
-                        })
-                        .executes(ctx -> self(ctx, player -> {
-                            ParsedPinRef parsed;
-                            try {
-                                parsed = parsePinRef(string(ctx, "ref"));
-                            } catch (IllegalArgumentException invalid) {
-                                messages.sendArgs(player, "advancement.invalid-command");
-                                return;
-                            }
-                            switch (parsed.kind()) {
-                                case CLEAR -> {
-                                    engine.setPinnedRef(player, null);
-                                    messages.sendArgs(player, "advancement.unpinned");
-                                }
-                                case ADV, ADV_IMPLICIT -> {
-                                    boolean ok = engine.catalog().nodes().containsKey(parsed.id())
-                                            && engine.setPinnedRef(player, "adv:" + parsed.id());
-                                    messages.sendArgs(player, ok ? "advancement.pinned" : "advancement.unknown-node");
-                                }
-                                case CHL -> {
-                                    boolean ok = challenges.definition(parsed.id()) != null
-                                            && engine.setPinnedRef(player, "chl:" + parsed.id());
-                                    messages.sendArgs(player, ok ? "advancement.pinned" : "challenge.unknown");
-                                }
-                                case QST -> {
-                                    boolean ok = quests.definition(parsed.id()) != null
-                                            && engine.setPinnedRef(player, "qst:" + parsed.id());
-                                    messages.sendArgs(player, ok ? "advancement.pinned" : "quest.unknown");
-                                }
-                            }
-                        })));
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildToggle() {
-        return Commands.literal("toggle")
-                .then(Commands.literal("toast").executes(ctx -> self(ctx, player -> {
-                    boolean muted = engine.setToastMuted(player, !engine.isToastMuted(player.getUniqueId()));
-                    messages.sendArgs(player, muted ? "advancement.toast-muted" : "advancement.toast-enabled");
-                })))
-                .then(Commands.literal("hud").executes(ctx -> self(ctx, player -> {
-                    boolean muted = !modes.isHudMuted(player.getUniqueId());
-                    modes.setHudMuted(player, muted);
-                    messages.sendArgs(player, muted ? "hud.muted" : "hud.enabled");
-                })));
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildTop() {
-        var top = Commands.literal("top").executes(ctx -> {
-            if (ctx.getSource().getSender() instanceof Player player) {
-                scheduler.runHereOrForEntity(player, () -> ui.openTop(player), null);
-                return 1;
-            }
-            return printRanking(ctx.getSource().getSender(), Period.ALL, ScopeType.PLAYER);
-        });
-        for (Period period : Period.values()) {
-            var node = Commands.literal(period.name().toLowerCase(Locale.ROOT))
-                    .executes(ctx -> printRanking(ctx.getSource().getSender(), period, ScopeType.PLAYER));
-            for (ScopeType scope : List.of(ScopeType.PLAYER, ScopeType.ISLAND)) {
-                node.then(Commands.literal(scope.name().toLowerCase(Locale.ROOT))
-                        .executes(ctx -> printRanking(ctx.getSource().getSender(), period, scope)));
-            }
-            top.then(node);
-        }
-        return top;
-    }
-
-    private int printRanking(CommandSender sender, Period period, ScopeType scope) {
+    private void printRanking(CommandSender sender, Period period, ScopeType scope) {
         var rows = modes.top(period, scope, 10);
         if (!rows.isEmpty()) {
             for (int i = 0; i < rows.size(); i++) {
                 var row = rows.get(i);
                 messages.sendArgs(sender, "progress.rank", "rank", i + 1, "name", row.displayName(), "points", row.points());
             }
-            return 1;
+            return;
         }
         if (period == Period.ALL) {
             if (scope == ScopeType.PLAYER) {
@@ -532,7 +617,7 @@ public final class AdvancementCommandRegistrar {
                         String name = p.name().isBlank() ? p.player().toString() : p.name();
                         messages.sendArgs(sender, "progress.rank", "rank", i + 1, "name", name, "points", p.points());
                     }
-                    return 1;
+                    return;
                 }
             } else if (scope == ScopeType.ISLAND) {
                 var teamTop = engine.teamTop(ScopeType.ISLAND);
@@ -542,21 +627,11 @@ public final class AdvancementCommandRegistrar {
                         String name = t.displayName().isBlank() ? t.scopeKey().toString() : t.displayName();
                         messages.sendArgs(sender, "progress.rank", "rank", i + 1, "name", name, "points", t.points());
                     }
-                    return 1;
+                    return;
                 }
             }
         }
         messages.sendArgs(sender, "progress.empty-ranking");
-        return 1;
-    }
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildStats() {
-        return Commands.literal("stats")
-                .executes(ctx -> self(ctx, player -> sendStats(player, player.getUniqueId(), player.getName())))
-                .then(Commands.argument("player", tokenArgument())
-                        .suggests((_, builder) -> suggestOnlinePlayers(builder))
-                        .executes(ctx -> withResolvedPlayer(ctx.getSource().getSender(), string(ctx, "player"),
-                                resolved -> sendStats(ctx.getSource().getSender(), resolved.uuid(), resolved.name()))));
     }
 
     private void sendStats(CommandSender sender, UUID targetId, String name) {
@@ -599,13 +674,7 @@ public final class AdvancementCommandRegistrar {
         messages.sendArgs(sender, "progress.stats-box", "count", boxCount);
     }
 
-    // ---------- Admin Command Subtree ----------
-
-    private LiteralArgumentBuilder<CommandSourceStack> buildAdmin() {
-        return adminCommands.buildAdmin();
-    }
-
-    // ---------- Player & Scope Resolution (Non-Blocking) ----------
+    // ---------- Player & Scope Resolution (Non-Blocking via PlayerIdentityCache) ----------
 
     private CompletableFuture<@Nullable ResolvedPlayer> resolvePlayerAsync(String raw) {
         if (raw == null || raw.isBlank()) return CompletableFuture.completedFuture(null);
@@ -620,30 +689,22 @@ public final class AdvancementCommandRegistrar {
             if (byId != null) {
                 return CompletableFuture.completedFuture(new ResolvedPlayer(byId.getUniqueId(), byId.getName(), byId));
             }
-            OfflinePlayer cached = Bukkit.getOfflinePlayer(parsedUuid);
-            String name = cached.getName() != null ? cached.getName() : parsedUuid.toString();
+            String name = identityCache.findName(parsedUuid).orElse(parsedUuid.toString());
             return CompletableFuture.completedFuture(new ResolvedPlayer(parsedUuid, name, null));
+        }
+        var cachedUuid = identityCache.findUuid(trimmed);
+        if (cachedUuid.isPresent()) {
+            UUID id = cachedUuid.get();
+            String name = identityCache.findName(id).orElse(trimmed);
+            return CompletableFuture.completedFuture(new ResolvedPlayer(id, name, Bukkit.getPlayer(id)));
         }
         OfflinePlayer cached = Bukkit.getOfflinePlayerIfCached(trimmed);
         if (cached != null) {
             String name = cached.getName() != null ? cached.getName() : trimmed;
+            identityCache.record(cached.getUniqueId(), name);
             return CompletableFuture.completedFuture(new ResolvedPlayer(cached.getUniqueId(), name, cached.getPlayer()));
         }
-        var future = new CompletableFuture<@Nullable ResolvedPlayer>();
-        scheduler.runAsync(() -> {
-            try {
-                OfflinePlayer offline = Bukkit.getOfflinePlayer(trimmed);
-                if (!offline.hasPlayedBefore() && !offline.isOnline()) {
-                    future.complete(null);
-                } else {
-                    String name = offline.getName() != null ? offline.getName() : trimmed;
-                    future.complete(new ResolvedPlayer(offline.getUniqueId(), name, offline.getPlayer()));
-                }
-            } catch (RuntimeException ex) {
-                future.completeExceptionally(ex);
-            }
-        });
-        return future;
+        return CompletableFuture.completedFuture(null);
     }
 
     CompletableFuture<@Nullable Object> resolveScopeKeyAsync(ScopeType scope, String rawSubject) {
@@ -653,7 +714,6 @@ public final class AdvancementCommandRegistrar {
         if (scope == ScopeType.PLAYER) {
             return resolvePlayerAsync(rawSubject).thenApply(resolved -> resolved == null ? null : resolved.uuid());
         }
-        // ISLAND / TEAM: try resolving via player first (online/UUID/cached), else parse directly as scope key
         Player online = Bukkit.getPlayerExact(rawSubject);
         if (online != null) {
             Object key = engine.triggers().scopes().resolveScopeKey(scope, online.getUniqueId());
@@ -684,7 +744,7 @@ public final class AdvancementCommandRegistrar {
         };
     }
 
-    int withResolvedPlayer(CommandSender sender, String targetRaw, Consumer<ResolvedPlayer> action) {
+    void withResolvedPlayer(CommandSender sender, String targetRaw, Consumer<ResolvedPlayer> action) {
         resolvePlayerAsync(targetRaw).whenComplete((resolved, err) -> {
             if (err != null || resolved == null) {
                 messages.sendArgs(sender, "advancement.player-unavailable");
@@ -692,100 +752,14 @@ public final class AdvancementCommandRegistrar {
             }
             action.accept(resolved);
         });
-        return 1;
     }
 
-    int self(CommandContext<CommandSourceStack> ctx, Consumer<Player> action) {
-        if (ctx.getSource().getSender() instanceof Player player) {
+    void self(CommandSender sender, Consumer<Player> action) {
+        if (sender instanceof Player player) {
             scheduler.runHereOrForEntity(player, () -> action.accept(player), null);
-            return 1;
+            return;
         }
-        messages.sendArgs(ctx.getSource().getSender(), "advancement.player-required");
-        return 0;
-    }
-
-    // ---------- Suggestion Helpers ----------
-
-    CompletableFuture<Suggestions> suggestOnlinePlayers(SuggestionsBuilder builder) {
-        return suggestStrings(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList(), builder);
-    }
-
-    CompletableFuture<Suggestions> suggestGroupsForView(String view, SuggestionsBuilder builder) {
-        String norm = view.toLowerCase(Locale.ROOT).replace('-', '_');
-        return switch (norm) {
-            case ProgressUiOpener.VIEW_ACHIEVEMENTS -> suggestStrings(engine.catalog().tabs().keySet(), builder);
-            case ProgressUiOpener.VIEW_CHALLENGES -> suggestStrings(
-                    challenges.tiers().stream().map(ChallengeService.Tier::id).toList(), builder);
-            case ProgressUiOpener.VIEW_QUESTS -> suggestStrings(
-                    quests.categories().stream().map(QuestService.Category::id).toList(), builder);
-            case ProgressUiOpener.VIEW_DAILY -> suggestStrings(
-                    quests.pools().stream().map(QuestService.Pool::id).toList(), builder);
-            default -> builder.buildFuture();
-        };
-    }
-
-    CompletableFuture<Suggestions> suggestIdsForKind(String kindRaw, SuggestionsBuilder builder) {
-        TargetKind kind;
-        try {
-            kind = parseTargetKind(kindRaw);
-        } catch (IllegalArgumentException ignored) {
-            return builder.buildFuture();
-        }
-        return switch (kind) {
-            case ADV -> suggestStrings(engine.catalog().nodes().keySet(), builder);
-            case CHL -> suggestStrings(challenges.definitions().stream().map(ChallengeService.Definition::id).toList(), builder);
-            case QST -> suggestStrings(quests.definitions().stream().map(QuestService.Definition::id).toList(), builder);
-        };
-    }
-
-    CompletableFuture<Suggestions> suggestToggleIdsForKind(String kindRaw, SuggestionsBuilder builder) {
-        TargetKind kind;
-        try {
-            kind = parseTargetKind(kindRaw);
-        } catch (IllegalArgumentException ignored) {
-            return builder.buildFuture();
-        }
-        var out = new ArrayList<String>();
-        switch (kind) {
-            case ADV -> {
-                out.addAll(engine.catalog().nodes().keySet());
-                out.addAll(engine.catalog().tabs().keySet());
-            }
-            case CHL -> {
-                challenges.definitions().forEach(d -> out.add(d.id()));
-                challenges.tiers().forEach(t -> out.add(t.id()));
-            }
-            case QST -> {
-                quests.definitions().forEach(d -> out.add(d.id()));
-                quests.categories().forEach(c -> out.add(c.id()));
-                quests.pools().forEach(p -> out.add(p.id()));
-            }
-        }
-        return suggestStrings(out, builder);
-    }
-
-    CompletableFuture<Suggestions> suggestGroupsForKind(String kindRaw, SuggestionsBuilder builder) {
-        GroupKind kind;
-        try {
-            kind = parseGroupKind(kindRaw);
-        } catch (IllegalArgumentException ignored) {
-            return builder.buildFuture();
-        }
-        return switch (kind) {
-            case TAB -> suggestStrings(engine.catalog().tabs().keySet(), builder);
-            case TIER -> suggestStrings(challenges.tiers().stream().map(ChallengeService.Tier::id).toList(), builder);
-            case CATEGORY -> suggestStrings(quests.categories().stream().map(QuestService.Category::id).toList(), builder);
-        };
-    }
-
-    static CompletableFuture<Suggestions> suggestStrings(Collection<String> choices, SuggestionsBuilder builder) {
-        String remaining = builder.getRemainingLowerCase();
-        for (String choice : choices) {
-            if (choice != null && choice.toLowerCase(Locale.ROOT).startsWith(remaining)) {
-                builder.suggest(choice);
-            }
-        }
-        return builder.buildFuture();
+        messages.sendArgs(sender, "advancement.player-required");
     }
 
     private static @Nullable UUID tryParseUuid(String raw) {
@@ -797,15 +771,7 @@ public final class AdvancementCommandRegistrar {
         }
     }
 
-    static String string(CommandContext<CommandSourceStack> ctx, String key) {
-        return ctx.getArgument(key, Object.class).toString();
-    }
-
     static String format(double amount) {
         return amount == (long) amount ? Long.toString((long) amount) : Double.toString(amount);
-    }
-
-    static boolean isAdmin(CommandSourceStack source) {
-        return source.getSender().hasPermission("aetherquests.admin");
     }
 }

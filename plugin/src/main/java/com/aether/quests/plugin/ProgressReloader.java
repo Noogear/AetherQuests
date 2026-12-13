@@ -10,6 +10,10 @@ import com.aether.advancement.model.AdvancementNodeDef.ClaimMode;
 import com.aether.config.core.ConfigManager;
 import com.aether.config.diagnostic.DiagnosticSeverity;
 import com.aether.config.paper.MessageBundle;
+import com.aether.kernel.ReloadCoordinator;
+import com.aether.kernel.ReloadPrepared;
+import com.aether.kernel.ReloadReport;
+import com.aether.kernel.Reloadable;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.QuestService;
 import com.aether.quests.api.ValidationReport;
@@ -36,10 +40,28 @@ import java.util.Set;
  * achievements, challenges, quests, pools, menus, dialogs) without touching any live service.
  * Only if the merged {@link ValidationReport#ok()} is {@code true} does Stage 2 commit changes.</p>
  */
-public final class ProgressReloader {
+public final class ProgressReloader implements Reloadable {
     public interface UiBridge {
         ValidationReport validate(Path root, MessageBundle candidateMessages);
         void reload();
+    }
+
+    private static final class ReloadValidationException extends RuntimeException {
+        private final ValidationReport report;
+
+        ReloadValidationException(ValidationReport report) {
+            super(report.formatSummary());
+            this.report = report;
+        }
+
+        ValidationReport report() {
+            return report;
+        }
+    }
+
+    private record PreparedReload(ValidationReport report, Runnable commitAction, Runnable afterCommitAction) {
+        void commit() { commitAction.run(); }
+        void afterCommit() { afterCommitAction.run(); }
     }
 
     private final Plugin host;
@@ -57,6 +79,9 @@ public final class ProgressReloader {
     private final @Nullable Runnable onBukkitConfigReload;
 
     private volatile ProgressDefinitions.PluginConfig currentConfig;
+    private volatile @Nullable ReloadCoordinator coordinator;
+    private final ThreadLocal<ReloadScope> activeCoordinatorScope = new ThreadLocal<>();
+    private final ThreadLocal<ValidationReport> lastPreparedReport = new ThreadLocal<>();
 
     public ProgressReloader(
             Plugin host,
@@ -94,17 +119,78 @@ public final class ProgressReloader {
         return currentConfig;
     }
 
+    /** Registers this reloader with the kernel {@link ReloadCoordinator} for unified two-phase hot reloads. */
+    public AutoCloseable attachCoordinator(ReloadCoordinator coordinator, String moduleId) {
+        Objects.requireNonNull(coordinator, "coordinator");
+        Objects.requireNonNull(moduleId, "moduleId");
+        this.coordinator = coordinator;
+        AutoCloseable registration = coordinator.register(moduleId, this);
+        return () -> {
+            if (this.coordinator == coordinator) {
+                this.coordinator = null;
+            }
+            registration.close();
+        };
+    }
+
+    @Override
+    public ReloadPrepared prepareReload() {
+        ReloadScope scope = activeCoordinatorScope.get();
+        if (scope == null) scope = ReloadScope.ALL;
+        PreparedReload prepared = prepare(scope);
+        lastPreparedReport.set(prepared.report());
+        if (!prepared.report().ok()) {
+            throw new ReloadValidationException(prepared.report());
+        }
+        return ReloadPrepared.of(prepared::commit, prepared::afterCommit);
+    }
+
     /** Dry-run validation across all config, packs, items, lang, menus, and dialogs with zero live mutation. */
     public ValidationReport validateAll() {
-        return execute(ReloadScope.ALL, false);
+        return prepare(ReloadScope.ALL).report();
     }
 
     /** Two-stage atomic reload for the given {@link ReloadScope}. */
     public synchronized ValidationReport reload(ReloadScope scope) {
-        return execute(Objects.requireNonNull(scope, "scope"), true);
+        Objects.requireNonNull(scope, "scope");
+        ReloadCoordinator coord = this.coordinator;
+        if (coord == null) {
+            PreparedReload prepared = prepare(scope);
+            if (prepared.report().ok()) {
+                prepared.commit();
+                prepared.afterCommit();
+            }
+            return prepared.report();
+        }
+        activeCoordinatorScope.set(scope);
+        lastPreparedReport.remove();
+        try {
+            ReloadReport outcome = coord.reloadSync();
+            ValidationReport detailed = lastPreparedReport.get();
+            if (detailed != null) {
+                return detailed;
+            }
+            if (outcome instanceof ReloadReport.AlreadyRunning) {
+                return new ValidationReport(
+                        List.of(ValidationDiagnostic.error("reload", "", "Reload already in progress")),
+                        List.of());
+            }
+            if (outcome instanceof ReloadReport.Failure failure) {
+                if (failure.cause() instanceof ReloadValidationException rve) {
+                    return rve.report();
+                }
+                return new ValidationReport(
+                        List.of(ValidationDiagnostic.error(failure.failedModuleId(), "", failure.message())),
+                        List.of());
+            }
+            return ValidationReport.EMPTY;
+        } finally {
+            activeCoordinatorScope.remove();
+            lastPreparedReport.remove();
+        }
     }
 
-    private ValidationReport execute(ReloadScope scope, boolean commit) {
+    private PreparedReload prepare(ReloadScope scope) {
         boolean doConfig = scope == ReloadScope.ALL
                 || scope == ReloadScope.ACHIEVEMENTS
                 || scope == ReloadScope.CHALLENGES
@@ -222,54 +308,64 @@ public final class ProgressReloader {
         }
 
         ValidationReport report = new ValidationReport(errors, warnings);
-        if (!commit || !report.ok()) {
-            return report;
+        if (!report.ok()) {
+            return new PreparedReload(report, () -> {}, () -> {});
         }
 
-        // ---------- Stage 2: Atomic Commit ----------
-        if (doConfig) {
-            this.currentConfig = candidateConfig;
-            if (onBukkitConfigReload != null) {
-                onBukkitConfigReload.run();
-            }
-            if (modes != null) {
-                modes.hud().setMode(candidateConfig.modesConfig().hudMode());
-                modes.hud().setThrottleMillis(candidateConfig.modesConfig().hudThrottleMillis());
-            }
-        }
-        if (doLang) {
-            liveMessages.setDefaultLocale(Locale.forLanguageTag(this.currentConfig.locale().replace('_', '-')));
-            liveMessages.reload();
-        }
-        if (doItems && candidateSavedItems != null) {
-            savedItems.commitParsed(candidateSavedItems);
-        }
-        if (doAdv && advLoad != null) {
-            if (this.currentConfig.advancementsEnabled()) {
-                advancements.registerPack(host, advLoad.pack(), this.currentConfig.advancementSettings());
-            } else {
-                advancements.registerPack(host,
-                        new AdvancementPack(List.of(), List.of(), List.of()),
-                        new Settings(false, ClaimMode.AUTO, "claim_box", "GRAY_DYE", List.of()));
-            }
-        }
-        if (doChl && chlLoad != null) {
-            ChallengeService.Pack toCommit = this.currentConfig.challengesEnabled()
-                    ? chlLoad.pack()
-                    : new ChallengeService.Pack(List.of(), List.of());
-            challenges.registerPack(host, "local", toCommit);
-        }
-        if (doQst && qstLoad != null) {
-            QuestService.Pack toCommit = this.currentConfig.questsEnabled()
-                    ? qstLoad.pack()
-                    : new QuestService.Pack(List.of(), List.of(), List.of());
-            quests.registerPack(host, "local", toCommit);
-        }
-        if (doUi && ui != null) {
-            ui.reload();
-        }
+        final ProgressDefinitions.PluginConfig finalConfig = candidateConfig;
+        final Map<String, ItemStack> finalSavedItems = candidateSavedItems;
+        final DeclarativeAdvancementLoader.LoadResult finalAdvLoad = advLoad;
+        final ProgressDefinitions.ChallengeLoadResult finalChlLoad = chlLoad;
+        final ProgressDefinitions.QuestLoadResult finalQstLoad = qstLoad;
 
-        return report;
+        Runnable commitAction = () -> {
+            if (doConfig) {
+                this.currentConfig = finalConfig;
+                if (onBukkitConfigReload != null) {
+                    onBukkitConfigReload.run();
+                }
+                if (modes != null) {
+                    modes.hud().setMode(finalConfig.modesConfig().hudMode());
+                    modes.hud().setThrottleMillis(finalConfig.modesConfig().hudThrottleMillis());
+                }
+            }
+            if (doLang) {
+                liveMessages.setDefaultLocale(Locale.forLanguageTag(this.currentConfig.locale().replace('_', '-')));
+                liveMessages.reload();
+            }
+            if (doItems && finalSavedItems != null) {
+                savedItems.commitParsed(finalSavedItems);
+            }
+            if (doAdv && finalAdvLoad != null) {
+                if (this.currentConfig.advancementsEnabled()) {
+                    advancements.registerPack(host, finalAdvLoad.pack(), this.currentConfig.advancementSettings());
+                } else {
+                    advancements.registerPack(host,
+                            new AdvancementPack(List.of(), List.of(), List.of()),
+                            new Settings(false, ClaimMode.AUTO, "claim_box", "GRAY_DYE", List.of()));
+                }
+            }
+            if (doChl && finalChlLoad != null) {
+                ChallengeService.Pack toCommit = this.currentConfig.challengesEnabled()
+                        ? finalChlLoad.pack()
+                        : new ChallengeService.Pack(List.of(), List.of());
+                challenges.registerPack(host, "local", toCommit);
+            }
+            if (doQst && finalQstLoad != null) {
+                QuestService.Pack toCommit = this.currentConfig.questsEnabled()
+                        ? finalQstLoad.pack()
+                        : new QuestService.Pack(List.of(), List.of(), List.of());
+                quests.registerPack(host, "local", toCommit);
+            }
+        };
+
+        Runnable afterCommitAction = () -> {
+            if (doUi && ui != null) {
+                ui.reload();
+            }
+        };
+
+        return new PreparedReload(report, commitAction, afterCommitAction);
     }
 
     private AdvancementValidator.ValidationOutcome validateAdvancements(

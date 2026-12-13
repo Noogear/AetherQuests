@@ -2,24 +2,13 @@ package com.aether.quests.engine;
 
 import com.aether.advancement.delivery.RewardDisplay;
 import com.aether.database.AetherDatabase;
-import com.aether.database.SchemaMigration;
-import com.aether.database.SchemaMigrator;
-import com.aether.database.SqlDialect;
-import com.aether.database.SqlWriteSession;
 import com.aether.database.SqlReadSession;
 import com.aether.database.WriteBehindBatcher;
-import com.aether.item.InventoryOps;
 import com.aether.quests.api.QuestService;
-import com.aether.quests.api.event.ClaimBoxClaimEvent;
-import com.aether.quests.api.event.ClaimBoxQueueEvent;
-import com.aether.runtime.PaperRuntime;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
-import com.google.gson.Gson;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.jetbrains.annotations.Nullable;
@@ -32,27 +21,19 @@ import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.IsoFields;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Base64;
-import java.util.Collection;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Collectors;
 
 /**
  * Non-blocking persistence layer for Challenges, Quests, Rotation Pools, Claim Box, and Period Points.
@@ -63,9 +44,7 @@ import java.util.stream.Collectors;
  */
 public final class ProgressStorage implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ProgressStorage.class);
-    private static final Gson GSON = new Gson();
     private static final int MAX_CACHED_OWNERS = 4096;
-    private static final int LEADERBOARD_LIMIT = 100;
 
     @FunctionalInterface
     interface ItemCodec {
@@ -227,14 +206,11 @@ public final class ProgressStorage implements AutoCloseable {
         }
     }
 
-    private record EntryKey(Owner owner, String id) {}
-    private record PoolWriteKey(Owner owner, String poolId, String cycleKey) {}
-    private record PointKey(String periodKey, Owner owner) {}
-    private record PendingPoints(String displayName, long delta, long updatedAt) {}
-    private record LeaderboardKey(String periodKey, ScopeType scopeType) {}
-    private record Stamped<V>(long seq, @Nullable V value) {}
+    record EntryKey(Owner owner, String id) {}
+    record PoolWriteKey(Owner owner, String poolId, String cycleKey) {}
+    record Stamped<V>(long seq, @Nullable V value) {}
 
-    private static final class OwnerBucket {
+    static final class OwnerBucket {
         final ConcurrentHashMap<String, ChallengeState> challenges = new ConcurrentHashMap<>();
         final ConcurrentHashMap<String, TierClaimState> tierClaims = new ConcurrentHashMap<>();
         final ConcurrentHashMap<String, ActiveQuestState> activeQuests = new ConcurrentHashMap<>();
@@ -249,7 +225,6 @@ public final class ProgressStorage implements AutoCloseable {
 
         final AtomicLong epoch = new AtomicLong();
         volatile boolean loaded;
-        volatile long lastAccessNanos = System.nanoTime();
         volatile long challengeResetSeq;
         volatile long questResetSeq;
     }
@@ -260,11 +235,14 @@ public final class ProgressStorage implements AutoCloseable {
     private final ExecutorService ioExecutor;
     private final Object[] locks = new Object[128];
 
-    private final ProgressStorageSchema.SqlStatements sql;
+    private final ProgressOwnerSql ownerSql;
     private final ClaimBoxStore claimBox;
     private final PeriodLeaderboardStore leaderboardStore;
 
-    private final ConcurrentHashMap<Owner, OwnerBucket> owners = new ConcurrentHashMap<>();
+    private final Cache<Owner, OwnerBucket> ownersCache = Caffeine.newBuilder()
+            .maximumSize(MAX_CACHED_OWNERS)
+            .build();
+    private final ConcurrentMap<Owner, OwnerBucket> owners = ownersCache.asMap();
     private final ConcurrentHashMap<Owner, CompletableFuture<Void>> inFlightOwnerLoads = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Owner, Long> pendingOwnerEvictions = new ConcurrentHashMap<>();
 
@@ -296,9 +274,10 @@ public final class ProgressStorage implements AutoCloseable {
             return t;
         });
 
-        this.sql = ProgressStorageSchema.statementsFor(database.dialect());
+        var statements = ProgressStorageSchema.statementsFor(database.dialect());
+        this.ownerSql = new ProgressOwnerSql(statements);
         this.claimBox = new ClaimBoxStore(database, itemCodec, ioExecutor, this::lock, () -> closed);
-        this.leaderboardStore = new PeriodLeaderboardStore(database, defaultZone, sql.pointsUpsert());
+        this.leaderboardStore = new PeriodLeaderboardStore(database, defaultZone, statements.pointsUpsert());
 
         ProgressStorageSchema.migrate(database);
     }
@@ -317,7 +296,6 @@ public final class ProgressStorage implements AutoCloseable {
 
     private OwnerBucket bucket(Owner owner) {
         OwnerBucket b = owners.computeIfAbsent(owner, _ -> new OwnerBucket());
-        b.lastAccessNanos = System.nanoTime();
         pendingOwnerEvictions.remove(owner);
         return b;
     }
@@ -372,66 +350,22 @@ public final class ProgressStorage implements AutoCloseable {
     }
 
     private Runnable readOwner(SqlReadSession session, Owner owner, OwnerBucket b) throws SQLException {
-        String type = owner.type().name();
-        String id = owner.serializedId();
-        var loadedChl = new HashMap<String, ChallengeState>();
-        var loadedTiers = new HashMap<String, TierClaimState>();
-        var loadedActive = new HashMap<String, ActiveQuestState>();
-        var loadedHistory = new HashMap<String, QuestHistoryState>();
-        var loadedPools = new HashMap<PoolCycleKey, PoolAssignmentState>();
-
-        session.sql("""
-                SELECT challenge_id,completion_count,last_completed_at,cooldown_until,criteria_json,version
-                FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> loadedChl.put(
-                row.getString(1),
-                new ChallengeState(row.getInt(2), row.getLong(3), row.getLong(4),
-                        decodeDoubles(row.getString(5)), row.getLong(6))));
-        session.sql("""
-                SELECT tier_id,claimed_at,claimed_by
-                FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> {
-            String by = row.getString(3);
-            loadedTiers.put(row.getString(1), new TierClaimState(row.getLong(2),
-                    by == null || by.isBlank() ? null : UUID.fromString(by)));
-        });
-        session.sql("""
-                SELECT quest_id,pool_instance_id,stage_index,criteria_json,started_at,expires_at,version
-                FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> loadedActive.put(
-                row.getString(1),
-                new ActiveQuestState(row.getString(2), row.getInt(3), decodeDoubles(row.getString(4)),
-                        row.getLong(5), row.getLong(6), row.getLong(7))));
-        session.sql("""
-                SELECT quest_id,completion_count,last_completed_at,cooldown_until,last_status
-                FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> loadedHistory.put(
-                row.getString(1),
-                new QuestHistoryState(row.getInt(2), row.getLong(3), row.getLong(4),
-                        parseStatus(row.getString(5)))));
-        session.sql("""
-                SELECT pool_id,cycle_key,quest_ids_json,generated_at
-                FROM {{qst_pool_assignment}} WHERE owner_type=:type AND owner_id=:owner
-                """).bind("type", type).bind("owner", id).forEach(row -> {
-            var decoded = decodePoolJson(row.getString(3), row.getLong(4));
-            loadedPools.put(new PoolCycleKey(row.getString(1), row.getString(2)), decoded);
-        });
-
+        ProgressOwnerSql.LoadedOwner loaded = ownerSql.readOwner(session, owner);
         return () -> {
             if (owners.get(owner) != b) throw new java.util.concurrent.CancellationException("Owner evicted");
-            if (b.challengeResetSeq == 0) loadedChl.forEach((k, v) -> {
+            if (b.challengeResetSeq == 0) loaded.challenges().forEach((k, v) -> {
                 if (!b.mutatedChallenges.contains(k)) b.challenges.putIfAbsent(k, v);
             });
-            if (b.challengeResetSeq == 0) loadedTiers.forEach((k, v) -> {
+            if (b.challengeResetSeq == 0) loaded.tierClaims().forEach((k, v) -> {
                 if (!b.mutatedTierClaims.contains(k)) b.tierClaims.putIfAbsent(k, v);
             });
-            if (b.questResetSeq == 0) loadedActive.forEach((k, v) -> {
+            if (b.questResetSeq == 0) loaded.activeQuests().forEach((k, v) -> {
                 if (!b.mutatedActiveQuests.contains(k)) b.activeQuests.putIfAbsent(k, v);
             });
-            if (b.questResetSeq == 0) loadedHistory.forEach((k, v) -> {
+            if (b.questResetSeq == 0) loaded.questHistory().forEach((k, v) -> {
                 if (!b.mutatedQuestHistory.contains(k)) b.questHistory.putIfAbsent(k, v);
             });
-            if (b.questResetSeq == 0) loadedPools.forEach((k, v) -> {
+            if (b.questResetSeq == 0) loaded.poolAssignments().forEach((k, v) -> {
                 if (!b.mutatedPools.contains(k)) b.poolAssignments.putIfAbsent(k, v);
             });
             b.loaded = true;
@@ -728,16 +662,7 @@ public final class ProgressStorage implements AutoCloseable {
         return CompletableFuture.runAsync(() -> {
             try {
                 database.transaction(session -> {
-                    if (challengeId == null) {
-                        session.exec("DELETE FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId()).execute();
-                        session.exec("DELETE FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId()).execute();
-                    } else {
-                        session.exec("DELETE FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner AND challenge_id=:id")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId())
-                                .bind("id", challengeId).execute();
-                    }
+                    ownerSql.deleteChallengeScope(session, owner, challengeId);
                     return null;
                 });
             } catch (SQLException error) {
@@ -774,21 +699,7 @@ public final class ProgressStorage implements AutoCloseable {
         return CompletableFuture.runAsync(() -> {
             try {
                 database.transaction(session -> {
-                    if (questId == null) {
-                        session.exec("DELETE FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId()).execute();
-                        session.exec("DELETE FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId()).execute();
-                        session.exec("DELETE FROM {{qst_pool_assignment}} WHERE owner_type=:type AND owner_id=:owner")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId()).execute();
-                    } else {
-                        session.exec("DELETE FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId())
-                                .bind("id", questId).execute();
-                        session.exec("DELETE FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                                .bind("type", owner.type().name()).bind("owner", owner.serializedId())
-                                .bind("id", questId).execute();
-                    }
+                    ownerSql.deleteQuestScope(session, owner, questId);
                     return null;
                 });
             } catch (SQLException error) {
@@ -823,20 +734,7 @@ public final class ProgressStorage implements AutoCloseable {
         return CompletableFuture.runAsync(() -> {
             try {
                 database.transaction(session -> {
-                    String t = owner.type().name();
-                    String id = owner.serializedId();
-                    session.exec("DELETE FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner")
-                            .bind("type", t).bind("owner", id).execute();
-                    session.exec("DELETE FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner")
-                            .bind("type", t).bind("owner", id).execute();
-                    session.exec("DELETE FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner")
-                            .bind("type", t).bind("owner", id).execute();
-                    session.exec("DELETE FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner")
-                            .bind("type", t).bind("owner", id).execute();
-                    session.exec("DELETE FROM {{qst_pool_assignment}} WHERE owner_type=:type AND owner_id=:owner")
-                            .bind("type", t).bind("owner", id).execute();
-                    session.exec("DELETE FROM {{prg_period_points}} WHERE owner_type=:type AND owner_id=:owner")
-                            .bind("type", t).bind("owner", id).execute();
+                    ownerSql.deleteAllForOwner(session, owner);
                     return null;
                 });
                 leaderboardStore.markVersionChanged();
@@ -901,11 +799,11 @@ public final class ProgressStorage implements AutoCloseable {
         if (hasWrites) {
             try {
                 database.transaction(session -> {
-                    writeChallenges(session, chlBatch);
-                    writeTierClaims(session, tierBatch);
-                    writeActiveQuests(session, activeBatch);
-                    writeQuestHistory(session, historyBatch);
-                    writePoolAssignments(session, poolBatch);
+                    ownerSql.writeChallenges(session, chlBatch, owners::get);
+                    ownerSql.writeTierClaims(session, tierBatch, owners::get);
+                    ownerSql.writeActiveQuests(session, activeBatch, owners::get);
+                    ownerSql.writeQuestHistory(session, historyBatch, owners::get);
+                    ownerSql.writePoolAssignments(session, poolBatch, owners::get);
                     leaderboardStore.writePeriodPoints(session, pointBatch);
                     return null;
                 });
@@ -931,168 +829,7 @@ public final class ProgressStorage implements AutoCloseable {
                 }
             });
         }
-        trimBoundedOwners();
-    }
-
-    private void trimBoundedOwners() {
-        int excess = owners.size() - MAX_CACHED_OWNERS;
-        if (excess <= 0) return;
-        var candidates = owners.entrySet().stream()
-                .sorted(Comparator.comparingLong(e -> e.getValue().lastAccessNanos))
-                .limit(excess)
-                .toList();
-        for (var entry : candidates) {
-            Owner owner = entry.getKey();
-            OwnerBucket b = entry.getValue();
-            long epoch = b.epoch.get();
-            synchronized (lock(owner)) {
-                if (b.epoch.get() == epoch && !inFlightOwnerLoads.containsKey(owner)) {
-                    owners.remove(owner, b);
-                }
-            }
-        }
-    }
-
-    private void writeChallenges(SqlWriteSession session, Map<EntryKey, Stamped<ChallengeState>> batch) throws SQLException {
-        for (var entry : batch.entrySet()) {
-            EntryKey key = entry.getKey();
-            Stamped<ChallengeState> stamped = entry.getValue();
-            OwnerBucket b = owners.get(key.owner());
-            if (b != null && stamped.seq() <= b.challengeResetSeq) continue;
-            ChallengeState val = stamped.value();
-            if (val == null) {
-                session.exec("DELETE FROM {{chl_progress}} WHERE owner_type=:type AND owner_id=:owner AND challenge_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
-            } else {
-                session.exec(sql.chlUpsert())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("count", val.completionCount())
-                        .bind("lastCompleted", val.lastCompletedAt())
-                        .bind("cooldown", val.cooldownUntil())
-                        .bind("criteria", encodeDoubles(val.criteria()))
-                        .bind("version", val.version())
-                        .execute();
-            }
-        }
-    }
-
-    private void writeTierClaims(SqlWriteSession session, Map<EntryKey, Stamped<TierClaimState>> batch) throws SQLException {
-        for (var entry : batch.entrySet()) {
-            EntryKey key = entry.getKey();
-            Stamped<TierClaimState> stamped = entry.getValue();
-            OwnerBucket b = owners.get(key.owner());
-            if (b != null && stamped.seq() <= b.challengeResetSeq) continue;
-            TierClaimState val = stamped.value();
-            if (val == null) {
-                session.exec("DELETE FROM {{chl_tier_claims}} WHERE owner_type=:type AND owner_id=:owner AND tier_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
-            } else {
-                session.exec(sql.tierInsertIgnore() + """
-                         INTO {{chl_tier_claims}} (owner_type,owner_id,tier_id,claimed_at,claimed_by)
-                         VALUES (:type,:owner,:id,:at,:by)
-                        """)
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("at", val.claimedAt())
-                        .bind("by", val.claimedBy() == null ? null : val.claimedBy().toString())
-                        .execute();
-            }
-        }
-    }
-
-    private void writeActiveQuests(SqlWriteSession session, Map<EntryKey, Stamped<ActiveQuestState>> batch) throws SQLException {
-        for (var entry : batch.entrySet()) {
-            EntryKey key = entry.getKey();
-            Stamped<ActiveQuestState> stamped = entry.getValue();
-            OwnerBucket b = owners.get(key.owner());
-            if (b != null && stamped.seq() <= b.questResetSeq) continue;
-            ActiveQuestState val = stamped.value();
-            if (val == null) {
-                session.exec("DELETE FROM {{qst_active}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
-            } else {
-                session.exec(sql.qstActiveUpsert())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("poolInstance", val.poolInstanceId())
-                        .bind("stage", val.stageIndex())
-                        .bind("criteria", encodeDoubles(val.criteria()))
-                        .bind("started", val.startedAt())
-                        .bind("expires", val.expiresAt())
-                        .bind("version", val.version())
-                        .execute();
-            }
-        }
-    }
-
-    private void writeQuestHistory(SqlWriteSession session, Map<EntryKey, Stamped<QuestHistoryState>> batch) throws SQLException {
-        for (var entry : batch.entrySet()) {
-            EntryKey key = entry.getKey();
-            Stamped<QuestHistoryState> stamped = entry.getValue();
-            OwnerBucket b = owners.get(key.owner());
-            if (b != null && stamped.seq() <= b.questResetSeq) continue;
-            QuestHistoryState val = stamped.value();
-            if (val == null) {
-                session.exec("DELETE FROM {{qst_history}} WHERE owner_type=:type AND owner_id=:owner AND quest_id=:id")
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .execute();
-            } else {
-                session.exec(sql.qstHistoryUpsert())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("id", key.id())
-                        .bind("count", val.completionCount())
-                        .bind("lastCompleted", val.lastCompletedAt())
-                        .bind("cooldown", val.cooldownUntil())
-                        .bind("status", val.lastStatus().name())
-                        .execute();
-            }
-        }
-    }
-
-    private void writePoolAssignments(SqlWriteSession session, Map<PoolWriteKey, Stamped<PoolAssignmentState>> batch) throws SQLException {
-        for (var entry : batch.entrySet()) {
-            PoolWriteKey key = entry.getKey();
-            Stamped<PoolAssignmentState> stamped = entry.getValue();
-            OwnerBucket b = owners.get(key.owner());
-            if (b != null && stamped.seq() <= b.questResetSeq) continue;
-            PoolAssignmentState val = stamped.value();
-            if (val == null) {
-                session.exec("""
-                        DELETE FROM {{qst_pool_assignment}}
-                        WHERE pool_id=:pool AND cycle_key=:cycle AND owner_type=:type AND owner_id=:owner
-                        """)
-                        .bind("pool", key.poolId())
-                        .bind("cycle", key.cycleKey())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .execute();
-            } else {
-                session.exec(sql.poolUpsert())
-                        .bind("pool", key.poolId())
-                        .bind("cycle", key.cycleKey())
-                        .bind("type", key.owner().type().name())
-                        .bind("owner", key.owner().serializedId())
-                        .bind("quests", encodePoolJson(val))
-                        .bind("generated", val.generatedAt())
-                        .execute();
-            }
-        }
+        ownersCache.cleanUp();
     }
 
     // ---------- JSON Encoding / Decoding Delegations ----------
@@ -1108,7 +845,6 @@ public final class ProgressStorage implements AutoCloseable {
     static List<ItemStack> decodeItems(@Nullable String payloadJson, ItemCodec codec) { return ProgressStorageCodecs.decodeItems(payloadJson, codec); }
     static String encodePoolJson(PoolAssignmentState state) { return ProgressStorageCodecs.encodePoolJson(state); }
     static PoolAssignmentState decodePoolJson(@Nullable String json, long generatedAt) { return ProgressStorageCodecs.decodePoolJson(json, generatedAt); }
-    private static QuestService.Status parseStatus(@Nullable String raw) { return ProgressStorageCodecs.parseStatus(raw); }
 
     @Override
     public void close() throws SQLException {

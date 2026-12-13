@@ -2,22 +2,18 @@ package com.aether.quests.engine;
 
 import com.aether.action.ActionResult;
 import com.aether.action.EvalContext;
-import com.aether.advancement.config.ValidationDiagnostic;
 import com.aether.advancement.delivery.RewardDisplay;
-import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.TeamDisbandPolicy;
-import com.aether.advancement.objective.InteractiveTriggerChannel;
-import com.aether.advancement.objective.ObjectiveMatcher;
 import com.aether.advancement.objective.ObjectiveSpec;
-import com.aether.item.ItemMatcher;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.ValidationReport;
 import com.aether.quests.api.event.ChallengeCompleteEvent;
 import com.aether.quests.api.event.ChallengeTierUnlockEvent;
+import com.aether.quests.engine.ChallengeCatalogCompiler.Catalog;
+import com.aether.quests.engine.ChallengeCatalogCompiler.ObjRef;
 import com.aether.quests.engine.ProgressStorage.ChallengeState;
 import com.aether.quests.engine.ProgressStorage.Owner;
 import com.aether.runtime.PaperRuntime;
-import com.aether.text.placeholder.registry.CachePolicy;
 import com.aether.text.placeholder.registry.CompiledExpansion;
 import com.aether.text.placeholder.registry.PlaceholderModuleBuilder;
 import com.aether.trigger.bus.PlayerInterestIndex;
@@ -26,19 +22,14 @@ import com.aether.trigger.bus.TriggerSignal;
 import com.aether.trigger.scope.ScopeRegistry;
 import com.aether.trigger.scope.ScopeType;
 import org.bukkit.Bukkit;
-import org.bukkit.block.Block;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventPriority;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
 
-import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,18 +46,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     private record Source(Plugin owner, String id) {}
-    private record ObjRef(Definition definition, int index) {}
-
-    private record Catalog(
-            List<Tier> orderedTiers,
-            Map<String, Tier> tiersById,
-            Map<String, Definition> defsById,
-            Map<String, List<Definition>> defsByTier,
-            Map<String, ObjectiveDispatchIndex<ObjRef>> dispatchByTrigger,
-            Map<ObjectiveSpec, NearbyBlockScanner> scanners
-    ) {
-        static final Catalog EMPTY = new Catalog(List.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
-    }
 
     /** Immutable per-player snapshot for lock-free, SQL-free PlaceholderAPI queries from any thread. */
     static final class Snapshot {
@@ -99,6 +78,8 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
 
     private final ProgressModes modes;
     private final ProgressStorage storage;
+    private final ChallengeCatalogCompiler compiler;
+    private final ChallengeSubmissionProcessor submissionProcessor;
     private final Map<Source, Pack> packs = new LinkedHashMap<>();
     private final Map<Source, AutoCloseable> packHandles = new HashMap<>();
     private final Map<String, TriggerBus.Subscription> subscriptions = new HashMap<>();
@@ -116,6 +97,8 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     ChallengeEngine(ProgressModes modes, ProgressStorage storage) {
         this.modes = Objects.requireNonNull(modes, "modes");
         this.storage = Objects.requireNonNull(storage, "storage");
+        this.compiler = new ChallengeCatalogCompiler(modes);
+        this.submissionProcessor = new ChallengeSubmissionProcessor(modes, storage);
         registerActionWords();
         engineHandles.add(modes.scopes.listen(modes.host, this::onScopeEvent));
     }
@@ -135,85 +118,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
 
     @Override
     public ValidationReport validatePack(Pack pack, Set<String> knownTiers) {
-        Objects.requireNonNull(pack, "pack");
-        Set<String> externalTiers = knownTiers == null ? Set.of() : knownTiers;
-        var errors = new ArrayList<ValidationDiagnostic>();
-        var warnings = new ArrayList<String>();
-        var seenTiers = new HashMap<String, Tier>();
-        var seenDefs = new HashSet<String>();
-
-        for (Tier tier : pack.tiers()) {
-            if (seenTiers.putIfAbsent(tier.id(), tier) != null) {
-                errors.add(ValidationDiagnostic.error("challenges", "tier:" + tier.id(),
-                        "Duplicate challenge tier ID: " + tier.id()));
-            }
-        }
-        for (Definition def : pack.challenges()) {
-            String path = "challenge:" + def.id();
-            if (!seenDefs.add(def.id())) {
-                errors.add(ValidationDiagnostic.error("challenges", path,
-                        "Duplicate challenge ID: " + def.id()));
-            }
-            if (!def.tierId().isEmpty()) {
-                Tier tier = seenTiers.get(def.tierId());
-                if (tier == null && !externalTiers.contains(def.tierId())) {
-                    errors.add(ValidationDiagnostic.error("challenges", path,
-                            "Unknown challenge tier reference: " + def.tierId()));
-                } else if (tier != null && tier.scope() != def.scope()) {
-                    errors.add(ValidationDiagnostic.error("challenges", path,
-                            "Challenge scope " + def.scope() + " mismatches tier " + tier.id() + " scope " + tier.scope()));
-                }
-            }
-            for (int i = 0; i < def.objectives().size(); i++) {
-                validateObjective(path + ".objectives[" + i + "]", def.objectives().get(i), errors, warnings);
-            }
-            if (def.repeatable() && def.cooldownMillis() == 0 && !hasConsumingObjective(def)) {
-                warnings.add("Challenge '" + def.id() + "' is repeatable without consuming objectives or cooldown; batch submissions will be capped to 1.");
-            }
-        }
-        return new ValidationReport(errors, warnings);
-    }
-
-    private void validateObjective(String path, ObjectiveSpec objective,
-                                   List<ValidationDiagnostic> errors, List<String> warnings) {
-        String trigger = objective.triggerId();
-        if (trigger.startsWith("interactive:")) {
-            switch (trigger) {
-                case InteractiveTriggerChannel.CHECKMARK -> {}
-                case InteractiveTriggerChannel.SUBMIT_ITEM -> {
-                    Object rawItem = objective.params().get("item");
-                    if (rawItem == null || !ItemMatcher.parseObject(rawItem).isValid()) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "interactive:submit_item requires a valid 'item' matcher, got: " + rawItem));
-                    }
-                }
-                case InteractiveTriggerChannel.SUBMIT_CURRENCY -> {
-                    Object rawCurrency = objective.params().get("currency");
-                    if (rawCurrency != null && rawCurrency.toString().isBlank()) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "interactive:submit_currency 'currency' must not be blank"));
-                    }
-                }
-                case InteractiveTriggerChannel.SUBMIT_EXP -> {
-                    if (objective.target() < 1.0) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "interactive:submit_exp target must be >= 1"));
-                    }
-                }
-                case InteractiveTriggerChannel.NEARBY_SCAN -> {
-                    try {
-                        new NearbyBlockScanner(objective);
-                    } catch (IllegalArgumentException invalid) {
-                        errors.add(ValidationDiagnostic.error("challenges", path, invalid.getMessage()));
-                    }
-                }
-                default -> errors.add(ValidationDiagnostic.error("challenges", path,
-                        "Unsupported interactive challenge channel: " + trigger));
-            }
-        } else if (!modes.bus.isRegistered(trigger)) {
-            errors.add(ValidationDiagnostic.error("challenges", path,
-                    "Unknown trigger channel: " + trigger));
-        }
+        return compiler.validatePack(pack, knownTiers);
     }
 
     @Override
@@ -227,7 +132,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         var key = new Source(owner, sourceId);
         var candidate = new LinkedHashMap<>(packs);
         candidate.put(key, pack);
-        Catalog compiled = compileAll(candidate.values());
+        Catalog compiled = compiler.compileAll(candidate.values());
         installCatalog(compiled);
         packs.clear();
         packs.putAll(candidate);
@@ -261,89 +166,11 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
             pruned = candidate.entrySet().removeIf(entry -> entry.getValue().challenges().stream()
                     .anyMatch(def -> !def.tierId().isEmpty() && !tierIds.contains(def.tierId())));
         } while (pruned);
-        Catalog compiled = compileAll(candidate.values());
+        Catalog compiled = compiler.compileAll(candidate.values());
         installCatalog(compiled);
         packs.clear();
         packs.putAll(candidate);
         packHandles.keySet().retainAll(packs.keySet());
-    }
-
-    private Catalog compileAll(Collection<Pack> allPacks) {
-        var errors = new ArrayList<ValidationDiagnostic>();
-        var warnings = new ArrayList<String>();
-        var tiersById = new LinkedHashMap<String, Tier>();
-        var defsById = new LinkedHashMap<String, Definition>();
-        var defsByTier = new HashMap<String, List<Definition>>();
-        var refsByTrigger = new HashMap<String, List<ObjRef>>();
-        var scanners = new HashMap<ObjectiveSpec, NearbyBlockScanner>();
-
-        for (Pack pack : allPacks) {
-            for (Tier tier : pack.tiers()) {
-                if (tiersById.putIfAbsent(tier.id(), tier) != null) {
-                    errors.add(ValidationDiagnostic.error("challenges", "tier:" + tier.id(),
-                            "Duplicate challenge tier ID: " + tier.id()));
-                }
-            }
-        }
-        for (Pack pack : allPacks) {
-            for (Definition def : pack.challenges()) {
-                String path = "challenge:" + def.id();
-                if (defsById.putIfAbsent(def.id(), def) != null) {
-                    errors.add(ValidationDiagnostic.error("challenges", path,
-                            "Duplicate challenge ID: " + def.id()));
-                    continue;
-                }
-                if (!def.tierId().isEmpty()) {
-                    Tier tier = tiersById.get(def.tierId());
-                    if (tier == null) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "Unknown challenge tier reference: " + def.tierId()));
-                    } else if (tier.scope() != def.scope()) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "Challenge scope " + def.scope() + " mismatches tier " + tier.id() + " scope " + tier.scope()));
-                    }
-                    defsByTier.computeIfAbsent(def.tierId(), _ -> new ArrayList<>()).add(def);
-                }
-                for (int i = 0; i < def.objectives().size(); i++) {
-                    ObjectiveSpec obj = def.objectives().get(i);
-                    validateObjective(path + ".objectives[" + i + "]", obj, errors, warnings);
-                    if (InteractiveTriggerChannel.NEARBY_SCAN.equals(obj.triggerId())) {
-                        try {
-                            scanners.putIfAbsent(obj, new NearbyBlockScanner(obj));
-                        } catch (IllegalArgumentException ignored) {
-                            // Already recorded in errors
-                        }
-                    } else if (!obj.triggerId().startsWith("interactive:")) {
-                        refsByTrigger.computeIfAbsent(obj.triggerId(), _ -> new ArrayList<>())
-                                .add(new ObjRef(def, i));
-                    }
-                }
-            }
-        }
-        var report = new ValidationReport(errors, warnings);
-        if (!report.ok()) {
-            throw new IllegalArgumentException("Challenge pack validation failed:\n" + report.formatSummary());
-        }
-        report.warnings().forEach(w -> modes.host.getSLF4JLogger().warn("{}", w));
-
-        var orderedTiers = tiersById.values().stream()
-                .sorted(Comparator.comparingInt(Tier::order).thenComparing(Tier::id))
-                .toList();
-        var frozenByTier = new HashMap<String, List<Definition>>(defsByTier.size());
-        defsByTier.forEach((k, v) -> frozenByTier.put(k, List.copyOf(v)));
-        var dispatch = new HashMap<String, ObjectiveDispatchIndex<ObjRef>>(refsByTrigger.size());
-        refsByTrigger.forEach((trigger, refs) ->
-                dispatch.put(trigger, ObjectiveDispatchIndex.build(ObjRef.class, refs,
-                        ref -> ref.definition().objectives().get(ref.index()))));
-
-        return new Catalog(
-                orderedTiers,
-                Map.copyOf(tiersById),
-                Map.copyOf(defsById),
-                Map.copyOf(frozenByTier),
-                Map.copyOf(dispatch),
-                Map.copyOf(scanners)
-        );
     }
 
     private void installCatalog(Catalog next) {
@@ -558,13 +385,13 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
 
             if (!def.atomicSubmit()) {
                 // Non-atomic incremental submission on iteration 0
-                var partialResult = submitIncrementalLocked(snap, player, def, owner, state, now);
-                if (partialResult.progressed && !partialResult.completed) {
+                var partialResult = submissionProcessor.submitIncrementalLocked(snap, player, def, owner, state, now);
+                if (partialResult.progressed() && !partialResult.completed()) {
                     rebuildPlayerState(player);
-                    notifyHud(player, def, sumCriteria(def.objectives(), partialResult.newCriteria), def.totalTarget(), false);
+                    notifyHud(player, def, sumCriteria(def.objectives(), partialResult.newCriteria()), def.totalTarget(), false);
                     return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
                 }
-                if (!partialResult.completed) {
+                if (!partialResult.completed()) {
                     return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
                 }
                 finished = 1;
@@ -575,17 +402,14 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
                 storage.putChallenge(owner, def.id(), state);
                 // If batch requested more than 1 and repeatable without cooldown, try remaining atomic iterations
                 if (desired > 1) {
-                    int extra = submitAtomicBatchLocked(snap, player, def, owner, state, desired - 1,
-                            exactCountRequired, now, preparedBatch);
-                    if (exactCountRequired && (1 + extra) < desired) {
-                        // Already committed iteration 0 incrementally; report what was completed
-                    }
+                    int extra = submissionProcessor.submitAtomicBatchLocked(snap, player, def, owner, state, desired - 1,
+                            exactCountRequired, now, preparedBatch, this::prepareCompletionReward);
                     finished += extra;
                     newCount = prevCount + finished;
                 }
             } else {
-                finished = submitAtomicBatchLocked(snap, player, def, owner, state, desired,
-                        exactCountRequired, now, preparedBatch);
+                finished = submissionProcessor.submitAtomicBatchLocked(snap, player, def, owner, state, desired,
+                        exactCountRequired, now, preparedBatch, this::prepareCompletionReward);
                 if (finished == 0) {
                     return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
                 }
@@ -608,333 +432,6 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         rebuildPlayerState(player);
         notifyHud(player, def, def.totalTarget(), def.totalTarget(), true);
         return SubmitOutcome.ok(finished, overflow);
-    }
-
-    private int submitAtomicBatchLocked(
-            Catalog snap,
-            Player player,
-            Definition def,
-            Owner owner,
-            ChallengeState initialState,
-            int desiredIterations,
-            boolean exactRequired,
-            long now,
-            List<ProgressModes.PreparedRewards> preparedOut
-    ) {
-        var inventory = player.getInventory();
-        ItemStack[] workingInv = cloneContents(inventory.getStorageContents());
-        boolean invTouched = false;
-
-        int startExpPts = player.calculateTotalExperiencePoints();
-        int expPts = startExpPts;
-        int startExpLvl = player.getLevel();
-        int expLvl = startExpLvl;
-
-        var totalCurrencyChecks = new ArrayList<EconomyHelper.CurrencyCheck>();
-        var allBlocksToRemove = new ArrayList<Block>();
-        var allEntitiesToRemove = new ArrayList<Entity>();
-        var claimedBlocks = new HashSet<Block>();
-        var claimedEntities = new HashSet<Entity>();
-        var nonRemovingScanCache = new HashMap<ObjectiveSpec, Boolean>();
-
-        int completed = 0;
-        for (int iter = 0; iter < desiredIterations; iter++) {
-            ItemStack[] iterInv = cloneContents(workingInv);
-            int iterExpPts = expPts;
-            int iterExpLvl = expLvl;
-            var iterCurrency = new ArrayList<EconomyHelper.CurrencyCheck>();
-            var iterBlocks = new ArrayList<Block>();
-            var iterEntities = new ArrayList<Entity>();
-            var iterClaimedBlocks = new HashSet<>(claimedBlocks);
-            var iterClaimedEntities = new HashSet<>(claimedEntities);
-
-            boolean iterOk = true;
-            boolean anyInteractive = false;
-            List<Double> progress = iter == 0 ? initialState.criteria() : List.of();
-
-            for (int idx = 0; idx < def.objectives().size(); idx++) {
-                ObjectiveSpec obj = def.objectives().get(idx);
-                double current = idx < progress.size() ? progress.get(idx) : 0.0;
-                double remainingNeeded = Math.max(0.0, obj.target() - current);
-                String trigger = obj.triggerId();
-                String objId = def.id() + "/" + idx;
-
-                switch (trigger) {
-                    case InteractiveTriggerChannel.CHECKMARK -> {
-                        var sig = InteractiveTriggerChannel.checkmark(player, objId);
-                        if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) {
-                            iterOk = false;
-                        }
-                        anyInteractive = true;
-                    }
-                    case InteractiveTriggerChannel.SUBMIT_ITEM -> {
-                        int needed = (int) Math.ceil(remainingNeeded);
-                        if (needed > 0) {
-                            Object rawItem = obj.params().get("item");
-                            var matcher = ItemMatcher.parseObject(rawItem);
-                            if (!matcher.isValid()) {
-                                iterOk = false;
-                                break;
-                            }
-                            var sig = InteractiveTriggerChannel.submit(player, objId, String.valueOf(rawItem), needed);
-                            if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) {
-                                iterOk = false;
-                                break;
-                            }
-                            boolean consume = !Boolean.FALSE.equals(obj.params().get("consume"));
-                            if (!takeFromArray(iterInv, matcher, needed, consume)) {
-                                iterOk = false;
-                                break;
-                            }
-                            if (consume) invTouched = true;
-                        }
-                        anyInteractive = true;
-                    }
-                    case InteractiveTriggerChannel.SUBMIT_CURRENCY -> {
-                        if (remainingNeeded > 0.0) {
-                            String currency = obj.params().get("currency") instanceof String s && !s.isBlank() ? s : null;
-                            var sig = InteractiveTriggerChannel.submitCurrency(player, objId, currency, remainingNeeded);
-                            if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) {
-                                iterOk = false;
-                                break;
-                            }
-                            boolean consume = !Boolean.FALSE.equals(obj.params().get("consume"));
-                            var check = new EconomyHelper.CurrencyCheck(currency, BigDecimal.valueOf(remainingNeeded));
-                            var cumulative = new ArrayList<EconomyHelper.CurrencyCheck>(
-                                    totalCurrencyChecks.size() + iterCurrency.size() + 1);
-                            cumulative.addAll(totalCurrencyChecks);
-                            cumulative.addAll(iterCurrency);
-                            cumulative.add(check);
-                            if (!EconomyHelper.hasAll(modes.host, player, cumulative)) {
-                                iterOk = false;
-                                break;
-                            }
-                            if (consume) iterCurrency.add(check);
-                        }
-                        anyInteractive = true;
-                    }
-                    case InteractiveTriggerChannel.SUBMIT_EXP -> {
-                        int needed = (int) Math.ceil(remainingNeeded);
-                        if (needed > 0) {
-                            boolean levels = isLevelExpMode(obj.params());
-                            boolean consume = !Boolean.FALSE.equals(obj.params().get("consume"));
-                            var sig = InteractiveTriggerChannel.submitExp(player, objId, needed);
-                            if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) {
-                                iterOk = false;
-                                break;
-                            }
-                            if (levels) {
-                                if (iterExpLvl < needed) {
-                                    iterOk = false;
-                                    break;
-                                }
-                                if (consume) iterExpLvl -= needed;
-                            } else {
-                                if (iterExpPts < needed) {
-                                    iterOk = false;
-                                    break;
-                                }
-                                if (consume) iterExpPts -= needed;
-                            }
-                        }
-                        anyInteractive = true;
-                    }
-                    case InteractiveTriggerChannel.NEARBY_SCAN -> {
-                        var sig = InteractiveTriggerChannel.nearbyScan(player, objId);
-                        if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) {
-                            iterOk = false;
-                            break;
-                        }
-                        NearbyBlockScanner scanner = snap.scanners().get(obj);
-                        if (scanner == null) scanner = new NearbyBlockScanner(obj);
-                        if (scanner.consumesWorld()) {
-                            var match = scanner.scan(player, iterClaimedBlocks, iterClaimedEntities);
-                            if (!match.matched()) {
-                                iterOk = false;
-                                break;
-                            }
-                            iterBlocks.addAll(match.blocksToRemove());
-                            iterEntities.addAll(match.entitiesToRemove());
-                            iterClaimedBlocks.addAll(match.blocksToRemove());
-                            iterClaimedEntities.addAll(match.entitiesToRemove());
-                        } else {
-                            final NearbyBlockScanner s = scanner;
-                            boolean ok = nonRemovingScanCache.computeIfAbsent(obj, _ -> s.matches(player));
-                            if (!ok) {
-                                iterOk = false;
-                                break;
-                            }
-                        }
-                        anyInteractive = true;
-                    }
-                    default -> {
-                        if (current < obj.target()) iterOk = false;
-                    }
-                }
-                if (!iterOk) break;
-            }
-
-            if (!iterOk || !anyInteractive) {
-                if (exactRequired) return 0;
-                break;
-            }
-            workingInv = iterInv;
-            expPts = iterExpPts;
-            expLvl = iterExpLvl;
-            totalCurrencyChecks.addAll(iterCurrency);
-            allBlocksToRemove.addAll(iterBlocks);
-            allEntitiesToRemove.addAll(iterEntities);
-            claimedBlocks = iterClaimedBlocks;
-            claimedEntities = iterClaimedEntities;
-            completed++;
-        }
-
-        if (completed == 0 || (exactRequired && completed != desiredIterations)) {
-            return 0;
-        }
-
-        // Pre-prepare ALL rewards before deducting anything!
-        var batchPrepared = new ArrayList<ProgressModes.PreparedRewards>(completed);
-        try {
-            for (int i = 0; i < completed; i++) {
-                batchPrepared.add(prepareCompletionReward(player, def, owner, initialState.completionCount() + i, now));
-            }
-        } catch (RuntimeException invalid) {
-            modes.host.getSLF4JLogger().warn("Invalid reward configuration for challenge {}", def.id(), invalid);
-            return 0;
-        }
-
-        // Commit economy deduction FIRST so failures leave inventory/exp/world completely untouched
-        if (!totalCurrencyChecks.isEmpty()) {
-            UUID txId = UUID.nameUUIDFromBytes(
-                    ("chl-pay/" + owner.type() + "/" + owner.serializedId() + "/" + def.id()
-                            + "/" + initialState.version() + "/" + completed).getBytes(StandardCharsets.UTF_8));
-            if (!EconomyHelper.deductAll(modes.host, player, totalCurrencyChecks, txId, "challenge:" + def.id())) {
-                return 0;
-            }
-        }
-        if (invTouched) {
-            inventory.setStorageContents(workingInv);
-        }
-        if (expPts != startExpPts) {
-            player.setExperienceLevelAndProgress(expPts);
-        }
-        if (expLvl != startExpLvl) {
-            player.setLevel(expLvl);
-        }
-        for (Block block : allBlocksToRemove) {
-            block.setType(org.bukkit.Material.AIR, false);
-        }
-        for (Entity entity : allEntitiesToRemove) {
-            if (!(entity instanceof Player) && entity.isValid() && !entity.isDead()) {
-                entity.remove();
-            }
-        }
-
-        ChallengeState updated = new ChallengeState(
-                initialState.completionCount() + completed,
-                now,
-                now + def.cooldownMillis(),
-                List.of(),
-                initialState.version() + 1
-        );
-        storage.putChallenge(owner, def.id(), updated);
-        preparedOut.addAll(batchPrepared);
-        return completed;
-    }
-
-    private record IncrementalOutcome(boolean progressed, boolean completed, List<Double> newCriteria) {}
-
-    private IncrementalOutcome submitIncrementalLocked(
-            Catalog snap, Player player, Definition def, Owner owner, ChallengeState state, long now
-    ) {
-        var criteria = new ArrayList<Double>(def.objectives().size());
-        for (int i = 0; i < def.objectives().size(); i++) {
-            criteria.add(i < state.criteria().size() ? state.criteria().get(i) : 0.0);
-        }
-        boolean progressed = false;
-        var inventory = player.getInventory();
-
-        for (int idx = 0; idx < def.objectives().size(); idx++) {
-            ObjectiveSpec obj = def.objectives().get(idx);
-            double current = criteria.get(idx);
-            double remaining = obj.target() - current;
-            if (remaining <= 0.0) continue;
-            String objId = def.id() + "/" + idx;
-            switch (obj.triggerId()) {
-                case InteractiveTriggerChannel.CHECKMARK -> {
-                    var sig = InteractiveTriggerChannel.checkmark(player, objId);
-                    if (ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) {
-                        criteria.set(idx, obj.target());
-                        progressed = true;
-                    }
-                }
-                case InteractiveTriggerChannel.SUBMIT_ITEM -> {
-                    Object rawItem = obj.params().get("item");
-                    var matcher = ItemMatcher.parseObject(rawItem);
-                    if (!matcher.isValid()) continue;
-                    boolean consume = !Boolean.FALSE.equals(obj.params().get("consume"));
-                    int needed = (int) Math.ceil(remaining);
-                    int avail = com.aether.item.InventoryOps.count(inventory, matcher, needed);
-                    if (avail <= 0 || (!consume && avail < needed)) continue;
-                    var sig = InteractiveTriggerChannel.submit(player, objId, String.valueOf(rawItem), avail);
-                    if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) continue;
-                    if (!consume || com.aether.item.InventoryOps.take(inventory, matcher, avail)) {
-                        criteria.set(idx, Math.min(obj.target(), current + avail));
-                        progressed = true;
-                    }
-                }
-                case InteractiveTriggerChannel.SUBMIT_EXP -> {
-                    boolean levels = isLevelExpMode(obj.params());
-                    boolean consume = !Boolean.FALSE.equals(obj.params().get("consume"));
-                    int needed = (int) Math.ceil(remaining);
-                    int avail = levels ? player.getLevel() : player.calculateTotalExperiencePoints();
-                    int take = Math.min(avail, needed);
-                    if (take <= 0 || (!consume && avail < needed)) continue;
-                    var sig = InteractiveTriggerChannel.submitExp(player, objId, take);
-                    if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) continue;
-                    if (consume) {
-                        if (levels) player.setLevel(avail - take);
-                        else player.setExperienceLevelAndProgress(avail - take);
-                    }
-                    criteria.set(idx, Math.min(obj.target(), current + take));
-                    progressed = true;
-                }
-                case InteractiveTriggerChannel.SUBMIT_CURRENCY -> {
-                    String currency = obj.params().get("currency") instanceof String s && !s.isBlank() ? s : null;
-                    boolean consume = !Boolean.FALSE.equals(obj.params().get("consume"));
-                    var check = new EconomyHelper.CurrencyCheck(currency, BigDecimal.valueOf(remaining));
-                    if (!EconomyHelper.hasAll(modes.host, player, List.of(check))) continue;
-                    var sig = InteractiveTriggerChannel.submitCurrency(player, objId, currency, remaining);
-                    if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) continue;
-                    UUID txId = UUID.nameUUIDFromBytes(
-                            ("chl-inc/" + owner.type() + "/" + owner.serializedId() + "/" + objId + "/" + now)
-                                    .getBytes(StandardCharsets.UTF_8));
-                    if (!consume || EconomyHelper.deductAll(modes.host, player, List.of(check), txId, "challenge:" + def.id())) {
-                        criteria.set(idx, obj.target());
-                        progressed = true;
-                    }
-                }
-                case InteractiveTriggerChannel.NEARBY_SCAN -> {
-                    var sig = InteractiveTriggerChannel.nearbyScan(player, objId);
-                    if (!ObjectiveMatcher.matches(obj, sig, modes.actions.enrich(sig))) continue;
-                    NearbyBlockScanner scanner = snap.scanners().get(obj);
-                    if (scanner == null) scanner = new NearbyBlockScanner(obj);
-                    if (scanner.matchesAndApply(player)) {
-                        criteria.set(idx, obj.target());
-                        progressed = true;
-                    }
-                }
-                default -> {}
-            }
-        }
-
-        if (!progressed) return new IncrementalOutcome(false, false, state.criteria());
-        boolean done = ProgressModes.satisfied(def.objectives(), criteria) == def.objectives().size();
-        if (!done) {
-            storage.putChallenge(owner, def.id(), state.withCriteria(criteria));
-        }
-        return new IncrementalOutcome(true, done, criteria);
     }
 
     // ---------- Passive Signal Dispatch ----------
@@ -1410,7 +907,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
             var metrics = new Snapshot.NodeMetrics(def.owner(), state.completionCount(), def.maxTimes(),
                     state.cooldownUntil(), canSubmit);
             nodes.put(def.id(), metrics);
-            indexAliased(nodesByOwner, def.owner(), def.id(), metrics);
+            ChallengePlaceholderBinder.indexAliased(nodesByOwner, def.owner(), def.id(), metrics);
         }
 
         var tiers = new HashMap<String, Snapshot.TierMetrics>();
@@ -1421,13 +918,14 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
             TierView tv = buildTierView(snap, tier, owner, online);
             var tm = new Snapshot.TierMetrics(tv.completed(), tv.total(), tv.unlocked(), tv.waiverLeft());
             tiers.put(tier.id(), tm);
-            indexAliased(tiersByOwner, tier.owner(), tier.id(), tm);
+            ChallengePlaceholderBinder.indexAliased(tiersByOwner, tier.owner(), tier.id(), tm);
         }
 
         var frozenOwnerCounts = new HashMap<String, Snapshot.OwnerCounts>(ownerCounts.size());
         ownerCounts.forEach((k, v) -> frozenOwnerCounts.put(k, new Snapshot.OwnerCounts(v[0], v[1])));
         return new Snapshot(globalCompleted, globalTotal, Map.copyOf(frozenOwnerCounts),
-                Map.copyOf(tiers), freezeNested(tiersByOwner), Map.copyOf(nodes), freezeNested(nodesByOwner));
+                Map.copyOf(tiers), ChallengePlaceholderBinder.freezeNested(tiersByOwner),
+                Map.copyOf(nodes), ChallengePlaceholderBinder.freezeNested(nodesByOwner));
     }
 
     private Snapshot snapshotFor(UUID playerId) {
@@ -1442,7 +940,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         Objects.requireNonNull(builder, "builder");
         String normalizedOwner = ownerId == null ? "" : ownerId.trim().toLowerCase(Locale.ROOT);
         boolean includeGlobal = normalizedOwner.isEmpty() || "*".equals(normalizedOwner);
-        populatePlaceholders(normalizedOwner, includeGlobal, builder, "");
+        ChallengePlaceholderBinder.populate(normalizedOwner, includeGlobal, builder, "", this::snapshotFor, modes.clock);
         return builder.register();
     }
 
@@ -1450,84 +948,14 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
                                                      String prefix, boolean includeGlobal) {
         String normalizedOwner = ownerPlugin.toLowerCase(Locale.ROOT);
         var builder = expansion.module("", normalizedOwner);
-        populatePlaceholders(normalizedOwner, includeGlobal, builder, prefix);
+        ChallengePlaceholderBinder.populate(normalizedOwner, includeGlobal, builder, prefix, this::snapshotFor, modes.clock);
         return builder.register();
-    }
-
-    private void populatePlaceholders(String ownerId, boolean includeGlobal,
-                                      PlaceholderModuleBuilder builder, String prefix) {
-        builder.player(prefix + "completed", CachePolicy.none(), ctx -> {
-            if (ctx.player() == null) return "0";
-            Snapshot snap = snapshotFor(ctx.player().getUniqueId());
-            if (includeGlobal) return Integer.toString(snap.completed);
-            var counts = snap.byOwner.get(ownerId);
-            return counts == null ? "0" : Integer.toString(counts.completed());
-        });
-        builder.player(prefix + "total", CachePolicy.none(), ctx -> {
-            if (ctx.player() == null) return "0";
-            Snapshot snap = snapshotFor(ctx.player().getUniqueId());
-            if (includeGlobal) return Integer.toString(snap.total);
-            var counts = snap.byOwner.get(ownerId);
-            return counts == null ? "0" : Integer.toString(counts.total());
-        });
-        for (String metric : List.of("completed", "total", "unlocked", "waiver_left")) {
-            builder.pattern(prefix + "tier_{tier}_" + metric, CachePolicy.none(), (ctx, args) -> {
-                if (ctx.player() == null) return "unlocked".equals(metric) ? "false" : "0";
-                Snapshot snap = snapshotFor(ctx.player().getUniqueId());
-                String tierId = args.stringAt(0);
-                Snapshot.TierMetrics tm = includeGlobal
-                        ? snap.tiers.get(tierId)
-                        : lookupNested(snap.tiersByOwner, ownerId, tierId);
-                if (tm == null) return "unlocked".equals(metric) ? "false" : "0";
-                return switch (metric) {
-                    case "completed" -> Integer.toString(tm.completed());
-                    case "total" -> Integer.toString(tm.total());
-                    case "unlocked" -> Boolean.toString(tm.unlocked());
-                    case "waiver_left" -> Integer.toString(tm.waiverLeft());
-                    default -> "0";
-                };
-            });
-        }
-        for (String metric : List.of("count", "max", "cooldown", "can_submit")) {
-            builder.pattern(prefix + "node_{id}_" + metric, CachePolicy.none(), (ctx, args) -> {
-                if (ctx.player() == null) return "can_submit".equals(metric) ? "false" : "0";
-                Snapshot snap = snapshotFor(ctx.player().getUniqueId());
-                String nodeId = args.stringAt(0);
-                Snapshot.NodeMetrics nm = includeGlobal
-                        ? snap.nodes.get(nodeId)
-                        : lookupNested(snap.nodesByOwner, ownerId, nodeId);
-                if (nm == null) return "can_submit".equals(metric) ? "false" : "0";
-                return switch (metric) {
-                    case "count" -> Integer.toString(nm.completions());
-                    case "max" -> Integer.toString(nm.maxTimes());
-                    case "cooldown" -> ProgressFormatting.durationShort(Math.max(0L, nm.cooldownUntil() - modes.clock.millis()));
-                    case "can_submit" -> Boolean.toString(nm.canSubmit());
-                    default -> "0";
-                };
-            });
-        }
     }
 
     // ---------- Static Utilities ----------
 
     static boolean hasConsumingObjective(Definition def) {
-        for (ObjectiveSpec obj : def.objectives()) {
-            switch (obj.triggerId()) {
-                case InteractiveTriggerChannel.SUBMIT_ITEM,
-                     InteractiveTriggerChannel.SUBMIT_CURRENCY,
-                     InteractiveTriggerChannel.SUBMIT_EXP -> {
-                    if (!Boolean.FALSE.equals(obj.params().get("consume"))) return true;
-                }
-                case InteractiveTriggerChannel.NEARBY_SCAN -> {
-                    if (Boolean.TRUE.equals(obj.params().get("remove-blocks"))
-                            || Boolean.TRUE.equals(obj.params().get("remove-entities"))) {
-                        return true;
-                    }
-                }
-                default -> {}
-            }
-        }
-        return false;
+        return ChallengeSubmissionProcessor.hasConsumingObjective(def);
     }
 
     private boolean isEnabledIn(Catalog snap, Definition def) {
@@ -1539,15 +967,6 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         return override != null ? override : def.enabled();
     }
 
-    private static boolean isLevelExpMode(Map<String, Object> params) {
-        if (Boolean.TRUE.equals(params.get("levels"))) return true;
-        Object mode = params.get("mode");
-        if (mode == null) mode = params.get("unit");
-        if (mode == null) return false;
-        String s = mode.toString().trim().toLowerCase(Locale.ROOT);
-        return "level".equals(s) || "levels".equals(s);
-    }
-
     private static double sumCriteria(List<ObjectiveSpec> objectives, List<Double> criteria) {
         double sum = 0.0;
         for (int i = 0; i < objectives.size(); i++) {
@@ -1555,49 +974,6 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
             sum += Math.min(v, objectives.get(i).target());
         }
         return sum;
-    }
-
-    private static ItemStack[] cloneContents(ItemStack[] source) {
-        ItemStack[] copy = new ItemStack[source.length];
-        for (int i = 0; i < source.length; i++) {
-            copy[i] = source[i] == null ? null : source[i].clone();
-        }
-        return copy;
-    }
-
-    private static boolean takeFromArray(ItemStack[] storage, ItemMatcher matcher, int needed, boolean consume) {
-        int remaining = needed;
-        for (int slot = 0; slot < storage.length; slot++) {
-            ItemStack item = storage[slot];
-            if (!matcher.matches(item)) continue;
-            int take = Math.min(remaining, item.getAmount());
-            if (consume) {
-                storage[slot] = take == item.getAmount() ? null : item.asQuantity(item.getAmount() - take);
-            }
-            remaining -= take;
-            if (remaining == 0) return true;
-        }
-        return false;
-    }
-
-    private static <V> void indexAliased(Map<String, Map<String, V>> grouped, String owner, String fullId, V val) {
-        var map = grouped.computeIfAbsent(owner, _ -> new HashMap<>());
-        map.put(fullId, val);
-        int colon = fullId.indexOf(':');
-        if (colon > 0 && fullId.regionMatches(0, owner, 0, colon) && owner.length() == colon) {
-            map.putIfAbsent(fullId.substring(colon + 1), val);
-        }
-    }
-
-    private static <V> Map<String, Map<String, V>> freezeNested(Map<String, Map<String, V>> source) {
-        var out = new HashMap<String, Map<String, V>>(source.size());
-        source.forEach((k, v) -> out.put(k, Map.copyOf(v)));
-        return Map.copyOf(out);
-    }
-
-    private static <V> @Nullable V lookupNested(Map<String, Map<String, V>> grouped, String owner, String key) {
-        var map = grouped.get(owner);
-        return map == null ? null : map.get(key);
     }
 
     @Override

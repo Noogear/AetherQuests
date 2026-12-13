@@ -170,6 +170,7 @@ public final class ProgressModes implements Listener, AutoCloseable {
         this.storage = new ProgressStorage(database, config.zoneId(), itemCodec);
         this.claimBoxChannel = this::deliverToClaimBox;
         this.hud = new ProgressFeedbackHud(
+                host,
                 config.hudMode(),
                 config.hudThrottleMillis(),
                 this::isHudMuted,

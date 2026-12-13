@@ -20,6 +20,6 @@ public final class AetherQuestsPlugin extends AetherPlugin {
         var messages = MessageBundle.loadDefault(config, getDataPath(), this::getResource,
                 getConfig().getString("locale", "zh_CN"), "lang/zh_CN.yml", "lang/en_US.yml");
         messages.setPlugin(this);
-        AdvancementModule.install(this, AetherServiceHub.forPlugin(this), config, messages);
+        AdvancementModule.install(this, scope, reloader(), AetherServiceHub.forPlugin(this), config, messages);
     }
 }

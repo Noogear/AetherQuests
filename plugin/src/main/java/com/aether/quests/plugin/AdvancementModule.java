@@ -9,7 +9,9 @@ import com.aether.config.core.ConfigManager;
 import com.aether.config.paper.MessageBundle;
 import com.aether.database.AetherDatabase;
 import com.aether.database.DatabaseConfig;
+import com.aether.extension.ResourceScope;
 import com.aether.hook.placeholder.AetherPlaceholders;
+import com.aether.kernel.ReloadCoordinator;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.ProgressUiOpener;
 import com.aether.quests.api.QuestService;
@@ -58,7 +60,14 @@ final class AdvancementModule {
 
     private AdvancementModule() {}
 
-    static void install(JavaPlugin host, AetherServiceHub hub, ConfigManager config, MessageBundle messages) throws Exception {
+    static void install(
+            JavaPlugin host,
+            ResourceScope scope,
+            ReloadCoordinator reloadCoordinator,
+            AetherServiceHub hub,
+            ConfigManager config,
+            MessageBundle messages
+    ) throws Exception {
         Path root = host.getDataPath();
         for (String file : DEFAULT_RESOURCES) {
             if (Files.notExists(root.resolve(file))) {
@@ -121,11 +130,13 @@ final class AdvancementModule {
                 initialConfig
         );
 
+        scope.track(reloader.attachCoordinator(reloadCoordinator, "advancement"));
+
         ValidationReport startupReport = reloader.reload(ReloadScope.ALL);
         if (!startupReport.ok()) {
             host.getSLF4JLogger().warn("Progress definitions failed initial validation; will retry after ServerLoadEvent:\n{}",
                     startupReport.formatSummary());
-            host.getServer().getPluginManager().registerEvents(new Listener() {
+            Listener retryListener = new Listener() {
                 @EventHandler
                 public void afterStartup(ServerLoadEvent event) {
                     HandlerList.unregisterAll(this);
@@ -138,7 +149,9 @@ final class AdvancementModule {
                                 retry.formatSummary());
                     }
                 }
-            }, host);
+            };
+            host.getServer().getPluginManager().registerEvents(retryListener, host);
+            scope.track(() -> HandlerList.unregisterAll(retryListener));
         } else if (startupReport.hasWarnings()) {
             host.getSLF4JLogger().warn("Progress definitions loaded with warnings:\n{}", startupReport.formatSummary());
         }

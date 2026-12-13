@@ -6,6 +6,7 @@ import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.TeamDisbandPolicy;
 import com.aether.advancement.objective.ObjectiveSpec;
 import com.aether.runtime.hub.AetherServiceHub;
+import com.aether.runtime.hub.AetherServices;
 import com.aether.text.placeholder.registry.CompiledExpansion;
 import com.aether.text.placeholder.registry.PlaceholderModuleBuilder;
 import com.aether.trigger.scope.ScopeType;
@@ -164,7 +165,7 @@ public interface ChallengeService {
         Objects.requireNonNull(owner, "owner");
         ChallengeService service = AetherServiceHub.forPlugin(owner).findEngine(ChallengeService.class);
         if (service != null) return service;
-        return owner.getServer() == null ? null : owner.getServer().getServicesManager().load(ChallengeService.class);
+        return AetherServices.find(ChallengeService.class);
     }
 
     AutoCloseable registerPack(Plugin owner, String sourceId, Pack pack);

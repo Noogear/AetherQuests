@@ -1,6 +1,6 @@
 package com.aether.quests.api;
 
-import org.bukkit.Bukkit;
+import com.aether.runtime.hub.AetherServices;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
@@ -24,14 +24,10 @@ public interface NearbyScanPolicy {
     }
 
     static AutoCloseable register(Plugin owner, NearbyScanPolicy policy) {
-        Objects.requireNonNull(owner, "owner");
-        Objects.requireNonNull(policy, "policy");
-        var services = owner.getServer().getServicesManager();
-        services.register(NearbyScanPolicy.class, policy, owner, ServicePriority.Normal);
-        return () -> services.unregister(NearbyScanPolicy.class, policy);
+        return AetherServices.register(owner, NearbyScanPolicy.class, policy, ServicePriority.Normal);
     }
 
     static @Nullable NearbyScanPolicy find() {
-        return Bukkit.getServer() == null ? null : Bukkit.getServicesManager().load(NearbyScanPolicy.class);
+        return AetherServices.find(NearbyScanPolicy.class);
     }
 }

@@ -1,6 +1,7 @@
 package com.aether.quests.api;
 
 import com.aether.runtime.hub.AetherServiceHub;
+import com.aether.runtime.hub.AetherServices;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
@@ -28,6 +29,6 @@ public interface ProgressUiOpener {
         Objects.requireNonNull(owner, "owner");
         ProgressUiOpener opener = AetherServiceHub.forPlugin(owner).findEngine(ProgressUiOpener.class);
         if (opener != null) return opener;
-        return owner.getServer() == null ? null : owner.getServer().getServicesManager().load(ProgressUiOpener.class);
+        return AetherServices.find(ProgressUiOpener.class);
     }
 }

@@ -5,6 +5,7 @@ import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
 
 import java.time.Clock;
@@ -22,6 +23,57 @@ import java.util.function.Predicate;
  * progressed entry. Always dispatches Bukkit/Adventure calls onto the player's Folia entity scheduler.</p>
  */
 public final class ProgressFeedbackHud implements AutoCloseable {
+    public static final String HUD_CHANNEL_ID = "aetherquests:progress";
+    private static final long DEFAULT_ACTIONBAR_TTL_MILLIS = 3_000L;
+    private static final boolean HUD_ARBITRATOR_PRESENT = isClassPresent("com.aether.packet.hud.HudArbitrator");
+
+    private interface ActionBarSink {
+        void publish(Player player, Component text, boolean completed, long ttlMillis);
+        default void clear(UUID playerId) {}
+    }
+
+    private static final ActionBarSink DIRECT_SINK = (player, text, _, _) -> player.sendActionBar(text);
+
+    private static final class ArbitratorBridge {
+        static ActionBarSink create(Plugin host) {
+            var arbitrator = com.aether.packet.hud.HudArbitrator.sharedOrLocal(host);
+            return new ActionBarSink() {
+                @Override
+                public void publish(Player player, Component text, boolean completed, long ttlMillis) {
+                    var priority = completed
+                            ? com.aether.packet.hud.HudArbitrator.ChannelPriority.STATUS
+                            : com.aether.packet.hud.HudArbitrator.ChannelPriority.PROGRESS;
+                    arbitrator.publish(player, HUD_CHANNEL_ID, priority, text, ttlMillis);
+                }
+
+                @Override
+                public void clear(UUID playerId) {
+                    arbitrator.clear(playerId, HUD_CHANNEL_ID);
+                }
+            };
+        }
+    }
+
+    private static ActionBarSink resolveActionBarSink(@Nullable Plugin host) {
+        if (host == null || !HUD_ARBITRATOR_PRESENT) {
+            return DIRECT_SINK;
+        }
+        try {
+            return ArbitratorBridge.create(host);
+        } catch (LinkageError | RuntimeException unavailable) {
+            return DIRECT_SINK;
+        }
+    }
+
+    private static boolean isClassPresent(String className) {
+        try {
+            Class.forName(className, false, ProgressFeedbackHud.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException | LinkageError missing) {
+            return false;
+        }
+    }
+
     public enum Mode {
         ACTIONBAR,
         BOSSBAR,
@@ -83,6 +135,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
     private final java.util.function.BiConsumer<Player, Runnable> entityDispatch;
     private final @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler;
     private final Clock clock;
+    private final ActionBarSink actionBarSink;
     private final ConcurrentHashMap<UUID, PlayerState> states = new ConcurrentHashMap<>();
 
     private volatile Mode mode;
@@ -99,6 +152,19 @@ public final class ProgressFeedbackHud implements AutoCloseable {
             @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler,
             Clock clock
     ) {
+        this(null, mode, throttleMillis, mutedCheck, pinnedResolver, entityDispatch, hideScheduler, clock);
+    }
+
+    public ProgressFeedbackHud(
+            @Nullable Plugin host,
+            Mode mode,
+            long throttleMillis,
+            Predicate<UUID> mutedCheck,
+            Function<UUID, @Nullable HudEntry> pinnedResolver,
+            java.util.function.BiConsumer<Player, Runnable> entityDispatch,
+            @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler,
+            Clock clock
+    ) {
         this.mode = Objects.requireNonNull(mode, "mode");
         this.throttleMillis = Math.max(0L, throttleMillis);
         this.mutedCheck = Objects.requireNonNull(mutedCheck, "mutedCheck");
@@ -106,6 +172,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
         this.entityDispatch = Objects.requireNonNull(entityDispatch, "entityDispatch");
         this.hideScheduler = hideScheduler;
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.actionBarSink = resolveActionBarSink(host);
         this.renderer = HudRenderer.DEFAULT;
     }
 
@@ -153,7 +220,8 @@ public final class ProgressFeedbackHud implements AutoCloseable {
         if (closed || !player.isOnline() || mutedCheck.test(player.getUniqueId())) return;
         Component text = renderer.render(player, entry);
         if (currentMode == Mode.ACTIONBAR || currentMode == Mode.BOTH) {
-            player.sendActionBar(text);
+            long ttl = Math.max(DEFAULT_ACTIONBAR_TTL_MILLIS, this.throttleMillis + 2_000L);
+            actionBarSink.publish(player, text, entry.completed(), ttl);
         }
         if (currentMode == Mode.BOSSBAR || currentMode == Mode.BOTH) {
             synchronized (state) {
@@ -191,7 +259,9 @@ public final class ProgressFeedbackHud implements AutoCloseable {
 
     public void clearPlayer(Player player) {
         if (player == null) return;
-        PlayerState state = states.remove(player.getUniqueId());
+        UUID playerId = player.getUniqueId();
+        actionBarSink.clear(playerId);
+        PlayerState state = states.remove(playerId);
         if (state == null) return;
         synchronized (state) {
             if (state.hideTask != null) {
@@ -206,6 +276,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
     }
 
     public void forget(UUID playerId) {
+        actionBarSink.clear(playerId);
         PlayerState state = states.remove(playerId);
         if (state == null) return;
         synchronized (state) {

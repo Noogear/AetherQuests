@@ -89,7 +89,7 @@ final class PeriodLeaderboardStore {
     Map<PointKey, PendingPoints> drainPendingPoints() {
         if (pendingPoints.isEmpty()) return Map.of();
         var drained = new HashMap<PointKey, PendingPoints>();
-        for (PointKey key : List.copyOf(pendingPoints.keySet())) {
+        for (PointKey key : pendingPoints.keySet()) {
             PendingPoints val = pendingPoints.remove(key);
             if (val != null) drained.put(key, val);
         }

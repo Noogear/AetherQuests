@@ -1,5 +1,7 @@
 package com.aether.quests.engine;
 
+import com.aether.runtime.hub.AetherServices;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
@@ -45,6 +47,18 @@ final class EconomyHelper {
     }
 
     private static final class Bridge {
+        private static final AetherServices.ServiceRef<com.aether.economy.ledger.EconomyLedgerService> LEDGER_REF =
+                AetherServices.watch(com.aether.economy.ledger.EconomyLedgerService.class);
+
+        private static @Nullable com.aether.economy.ledger.EconomyLedgerService resolveLedger(Plugin host) {
+            var ledger = LEDGER_REF.get();
+            if (ledger != null) return ledger;
+            if (Bukkit.getServer() == null && host.getServer() != null) {
+                return host.getServer().getServicesManager().load(com.aether.economy.ledger.EconomyLedgerService.class);
+            }
+            return null;
+        }
+
         private static @Nullable com.aether.economy.ledger.CurrencySpec resolveCurrency(
                 com.aether.economy.ledger.EconomyLedgerService ledger,
                 @Nullable String currencyKey
@@ -80,8 +94,7 @@ final class EconomyHelper {
         }
 
         static boolean hasAll(Plugin host, Player player, List<CurrencyCheck> checks) {
-            if (host.getServer() == null) return false;
-            var ledger = host.getServer().getServicesManager().load(com.aether.economy.ledger.EconomyLedgerService.class);
+            var ledger = resolveLedger(host);
             if (ledger == null) return false;
             var totals = aggregate(ledger, checks);
             if (totals == null) return false;
@@ -93,8 +106,7 @@ final class EconomyHelper {
         }
 
         static boolean deductAll(Plugin host, Player player, List<CurrencyCheck> checks, UUID txId, String reason) {
-            if (host.getServer() == null) return false;
-            var ledger = host.getServer().getServicesManager().load(com.aether.economy.ledger.EconomyLedgerService.class);
+            var ledger = resolveLedger(host);
             if (ledger == null) return false;
             var totals = aggregate(ledger, checks);
             if (totals == null || totals.isEmpty()) return false;

@@ -5,6 +5,7 @@ import com.aether.action.ReactionPlan;
 import com.aether.advancement.model.AdvancementNodeDef;
 import com.aether.advancement.objective.ObjectiveSpec;
 import com.aether.runtime.hub.AetherServiceHub;
+import com.aether.runtime.hub.AetherServices;
 import com.aether.text.placeholder.registry.CompiledExpansion;
 import com.aether.text.placeholder.registry.PlaceholderModuleBuilder;
 import com.aether.trigger.scope.ScopeType;
@@ -217,7 +218,7 @@ public interface QuestService {
         Objects.requireNonNull(owner, "owner");
         QuestService service = AetherServiceHub.forPlugin(owner).findEngine(QuestService.class);
         if (service != null) return service;
-        return owner.getServer() == null ? null : owner.getServer().getServicesManager().load(QuestService.class);
+        return AetherServices.find(QuestService.class);
     }
 
     AutoCloseable registerPack(Plugin owner, String sourceId, Pack pack);

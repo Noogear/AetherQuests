@@ -1,9 +1,8 @@
 package com.aether.quests.engine;
 
 import com.aether.advancement.AdvancementService;
-import com.aether.advancement.delivery.DeliveryRouter;
-import com.aether.advancement.objective.NearbyScanHook;
-import com.aether.advancement.objective.ObjectiveRegistry;
+import com.aether.action.delivery.DeliveryRouter;
+import com.aether.objective.ObjectiveRegistry;
 import com.aether.advancement.scope.TeamPolicyRegistry;
 import com.aether.database.AetherDatabase;
 import com.aether.database.DatabaseConfig;
@@ -19,6 +18,8 @@ import com.aether.economy.ledger.TransferReceipt;
 import com.aether.item.ItemComponents;
 import com.aether.runtime.hub.AetherServiceHub;
 import com.aether.trigger.action.TriggerActionLibrary;
+import com.aether.trigger.builtin.RepetitiveChannel;
+import com.aether.trigger.builtin.SpatialRegionChannel;
 import com.aether.trigger.bus.TriggerBus;
 import com.aether.trigger.filter.AntiAbusePolicy;
 import com.aether.trigger.scope.ScopeRegistry;
@@ -62,7 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /** Headless JUnit test kit (no live CraftBukkit/Paper server required). */
 final class TestKit {
-    static final AntiAbusePolicy NO_ABUSE = new AntiAbusePolicy(Set.of(), Set.of(), Set.of(), false, false, false, 0L);
+    static final AntiAbusePolicy NO_ABUSE = AntiAbusePolicy.NONE;
 
     private TestKit() {}
 
@@ -368,6 +369,11 @@ final class TestKit {
             reg.declare("vanilla:fish_catch");
             reg.declare("vanilla:smelt_item");
             reg.declare("external:signal");
+            reg.declare(RepetitiveChannel.PLAYER);
+            reg.declare(RepetitiveChannel.SERVER);
+            reg.declare(SpatialRegionChannel.REACH);
+            reg.declare(SpatialRegionChannel.ENTER);
+            reg.declare(SpatialRegionChannel.LEAVE);
 
             this.objectiveRegistry = new ObjectiveRegistry(hub);
             this.advancements = (AdvancementService) Proxy.newProxyInstance(
@@ -376,10 +382,6 @@ final class TestKit {
                         case "delivery" -> deliveryRouter;
                         case "teamPolicies" -> teamPolicies;
                         case "objectives" -> objectiveRegistry;
-                        case "setNearbyScanHook" -> {
-                            objectiveRegistry.setNearbyScanHook((NearbyScanHook) args[0]);
-                            yield null;
-                        }
                         case "pinnedRef" -> pinnedRefs.get((UUID) args[0]);
                         case "setPinnedRef" -> {
                             UUID id = ((Player) args[0]).getUniqueId();

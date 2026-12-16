@@ -2,9 +2,9 @@ package com.aether.quests.plugin.ui;
 
 import com.aether.action.ActionResult;
 import com.aether.advancement.AdvancementEngine;
-import com.aether.advancement.delivery.RewardDisplay;
+import com.aether.action.delivery.RewardDisplay;
 import com.aether.advancement.model.AdvancementTabDef;
-import com.aether.advancement.objective.InteractiveTriggerChannel;
+import com.aether.objective.InteractiveTriggerChannel;
 import com.aether.config.paper.MessageBundle;
 import com.aether.dialog.DialogActionContext;
 import com.aether.dialog.DialogRegistry;
@@ -61,20 +61,9 @@ final class AchievementUiBindings {
         });
         reg.registerActionHandle("advancement:interact", ctx -> {
             String nodeId = ctx.variable("node_id");
-            var node = engine.catalog().nodes().get(nodeId);
-            boolean accepted = false;
-            if (node != null) {
-                if (node.atomicSubmit()) {
-                    accepted = engine.interactAllAtomic(ctx.player(), nodeId);
-                } else {
-                    for (int i = 0; i < node.objectives().size(); i++) {
-                        if (InteractiveTriggerChannel.isInteractive(node.objectives().get(i).triggerId())) {
-                            accepted |= engine.interact(ctx.player(), nodeId, i);
-                        }
-                    }
-                }
+            if (nodeId != null) {
+                host.sendSubmitFeedback(ctx.player(), engine.submit(ctx.player(), nodeId));
             }
-            messages.sendArgs(ctx.player(), accepted ? "advancement.progress-updated" : "advancement.objective-blocked");
             host.reopenNodeDetail(ctx.player(), nodeId, AchievementUiHost.castFilter(ctx.value("filter")));
             return ActionResult.CONTINUE;
         });
@@ -111,6 +100,15 @@ final class AchievementUiBindings {
             String id = ctx.variable("quest_id");
             boolean ok = id != null && modes.quests().start(ctx.player(), id);
             messages.sendArgs(ctx.player(), ok ? "quest.started" : "quest.denied");
+            host.reopenQuestDetail(ctx.player(), id, Boolean.TRUE.equals(ctx.value("from_daily")),
+                    AchievementUiHost.strVal(ctx.value("return_group")), AchievementUiHost.strVal(ctx.value("return_owner")));
+            return ActionResult.CONTINUE;
+        });
+        reg.registerActionHandle("quest:submit", ctx -> {
+            String id = ctx.variable("quest_id");
+            if (id != null) {
+                host.sendSubmitFeedback(ctx.player(), modes.quests().submit(ctx.player(), id));
+            }
             host.reopenQuestDetail(ctx.player(), id, Boolean.TRUE.equals(ctx.value("from_daily")),
                     AchievementUiHost.strVal(ctx.value("return_group")), AchievementUiHost.strVal(ctx.value("return_owner")));
             return ActionResult.CONTINUE;
@@ -157,7 +155,7 @@ final class AchievementUiBindings {
         String id = ctx.variable("challenge_id");
         if (id != null) {
             var outcome = modes.challenges().submit(ctx.player(), id, times);
-            host.sendChallengeSubmitFeedback(ctx.player(), outcome);
+            host.sendSubmitFeedback(ctx.player(), outcome);
         }
         host.reopenChallengeDetail(ctx.player(), id, AchievementUiHost.strVal(ctx.value("return_group")), AchievementUiHost.strVal(ctx.value("return_owner")));
         return ActionResult.CONTINUE;

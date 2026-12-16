@@ -1,6 +1,6 @@
 package com.aether.quests.engine;
 
-import com.aether.advancement.delivery.RewardDisplay;
+import com.aether.action.delivery.RewardDisplay;
 import com.aether.database.AetherDatabase;
 import com.aether.database.SqlReadSession;
 import com.aether.database.WriteBehindBatcher;

@@ -5,19 +5,22 @@ import com.aether.advancement.AdvancementEngine;
 import com.aether.advancement.AdvancementService.ClaimOutcome;
 import com.aether.advancement.AdvancementService.NodeView;
 import com.aether.advancement.AdvancementUiOpener;
-import com.aether.advancement.config.ValidationDiagnostic;
-import com.aether.advancement.delivery.RewardDisplay;
+import com.aether.objective.ValidationDiagnostic;
+import com.aether.action.delivery.RewardDisplay;
 import com.aether.advancement.model.AdvancementNodeDef.Visibility;
 import com.aether.advancement.model.AdvancementTabDef;
 import com.aether.advancement.model.FirstClearRecord;
-import com.aether.advancement.objective.InteractiveTriggerChannel;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.InteractiveTriggerChannel;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveValidator;
+import com.aether.objective.SubmitOutcome;
 import com.aether.advancement.runtime.OwnerIndexSnapshot;
 import com.aether.config.core.ConfigManager;
 import com.aether.config.diagnostic.ConfigDiagnostics;
 import com.aether.config.diagnostic.DiagnosticSeverity;
 import com.aether.config.paper.MessageBundle;
 import com.aether.dialog.DeclarativeDialogHost;
+import com.aether.dialog.DialogModule;
 import com.aether.dialog.DialogRegistry;
 import com.aether.gui.menu.DeclarativeMenuHost;
 import com.aether.gui.menu.EntryData;
@@ -108,6 +111,7 @@ public final class AchievementUiHost implements AdvancementUiOpener, ProgressUiO
             "challenge:pin",
             "challenge:back",
             "quest:start",
+            "quest:submit",
             "quest:pin",
             "quest:open_cancel",
             "quest:back",
@@ -144,7 +148,7 @@ public final class AchievementUiHost implements AdvancementUiOpener, ProgressUiO
         this.configManager = Objects.requireNonNull(config, "config");
         this.bindings = new AchievementUiBindings(this, engine, modes, messages);
 
-        this.dialogs = new DeclarativeDialogHost(host, root.resolve("dialogs"), messages);
+        this.dialogs = DialogModule.host(host, root.resolve("dialogs"), messages);
         for (String required : REQUIRED_DIALOGS) {
             dialogs.registry().requireDialog(required);
         }
@@ -491,6 +495,9 @@ public final class AchievementUiHost implements AdvancementUiOpener, ProgressUiO
         QuestService.Status status = view == null ? QuestService.Status.LOCKED : view.status();
         int stageIdx = view == null ? 0 : Math.clamp(view.stageIndex(), 0, Math.max(0, def.stages().size() - 1));
         var stage = def.stages().get(stageIdx);
+        List<Double> criteria = view == null ? List.of() : view.stageObjectiveProgress();
+        boolean interactive = status == QuestService.Status.ACTIVE
+                && ObjectiveValidator.hasUnfinishedInteractive(stage.objectives(), criteria);
         long remMs = (view != null && view.expiresAt() > 0L) ? Math.max(0L, view.expiresAt() - System.currentTimeMillis()) : 0L;
 
         var values = new HashMap<String, Object>();
@@ -504,11 +511,13 @@ public final class AchievementUiHost implements AdvancementUiOpener, ProgressUiO
         values.put("stage_index", stageIdx + 1);
         values.put("stage_total", def.stages().size());
         values.put("stage_title", renderText(player, nonBlank(stage.title(), stage.id()), Map.of()));
+        values.put("stage_objectives", summarizeObjectives(stage.objectives(), criteria));
         values.put("current", format(view == null ? 0.0 : view.current()));
         values.put("target", format(view == null ? stage.totalTarget() : view.target()));
         values.put("has_remaining", remMs > 0L);
         values.put("remaining_text", remMs > 0L ? formatDuration(remMs) : "");
         values.put("can_start", status == QuestService.Status.AVAILABLE);
+        values.put("interactive", interactive);
         values.put("can_cancel", status == QuestService.Status.ACTIVE && def.cancellable());
         dialogs.open(player, "quest_detail", values);
     }
@@ -561,22 +570,32 @@ public final class AchievementUiHost implements AdvancementUiOpener, ProgressUiO
         }
     }
 
-    public void sendChallengeSubmitFeedback(Player player, ChallengeService.SubmitOutcome outcome) {
+    public void sendSubmitFeedback(Player player, SubmitOutcome outcome) {
         if (outcome.success()) {
-            messages.sendArgs(player, "challenge.submitted", "count", outcome.completedTimes());
+            if (SubmitOutcome.REASON_PROGRESSED.equals(outcome.reason())) {
+                messages.sendArgs(player, "progress.submit-progressed");
+            } else if (outcome.completedTimes() > 1) {
+                messages.sendArgs(player, "progress.submitted-batch", "count", outcome.completedTimes());
+            } else {
+                messages.sendArgs(player, "progress.submitted");
+            }
             if (outcome.overflowCount() > 0) {
                 messages.sendArgs(player, "advancement.overflow", "count", outcome.overflowCount());
             }
             return;
         }
         String key = switch (outcome.reason()) {
-            case ChallengeService.SubmitOutcome.REASON_COOLDOWN -> "challenge.on-cooldown";
-            case ChallengeService.SubmitOutcome.REASON_MAX_TIMES -> "challenge.max-times";
-            case ChallengeService.SubmitOutcome.REASON_LOCKED -> "challenge.locked";
-            case ChallengeService.SubmitOutcome.REASON_INSUFFICIENT -> "challenge.insufficient";
-            case ChallengeService.SubmitOutcome.REASON_ONLINE_RATIO -> "challenge.online-ratio";
-            case ChallengeService.SubmitOutcome.REASON_DISABLED -> "challenge.disabled";
-            default -> "challenge.denied";
+            case SubmitOutcome.REASON_COOLDOWN -> "challenge.on-cooldown";
+            case SubmitOutcome.REASON_MAX_TIMES -> "challenge.max-times";
+            case SubmitOutcome.REASON_LOCKED -> "challenge.locked";
+            case SubmitOutcome.REASON_INSUFFICIENT -> "challenge.insufficient";
+            case SubmitOutcome.REASON_ONLINE_RATIO -> "challenge.online-ratio";
+            case SubmitOutcome.REASON_CONTRIBUTE_DENIED -> "progress.contribute-denied";
+            case SubmitOutcome.REASON_DISABLED -> "challenge.disabled";
+            case SubmitOutcome.REASON_NOT_ACTIVE -> "quest.not-active";
+            case SubmitOutcome.REASON_EXPIRED -> "quest.expired";
+            case SubmitOutcome.REASON_NO_INTERACTIVE -> "progress.no-interactive";
+            default -> "progress.submit-denied";
         };
         messages.sendArgs(player, key);
     }

@@ -1,6 +1,6 @@
 dependencies {
     api(project(":api"))
-    for (module in listOf("action", "advancement", "database", "item", "packet", "runtime", "text", "trigger")) {
+    for (module in listOf("action", "advancement", "database", "item", "objective", "packet", "runtime", "text", "trigger")) {
         compileOnly("com.aether:aether-$module:${libs.versions.aetherLib.get()}")
         testImplementation("com.aether:aether-$module:${libs.versions.aetherLib.get()}")
     }

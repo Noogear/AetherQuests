@@ -1,14 +1,18 @@
 package com.aether.quests.plugin;
 
+import com.aether.objective.ObjectiveGroup;
+
 import com.aether.action.Action;
 import com.aether.action.EvalContext;
 import com.aether.action.ReactionPlan;
 import com.aether.advancement.config.AdvancementValidator;
 import com.aether.advancement.config.DeclarativeAdvancementLoader;
-import com.aether.advancement.config.GroupDefinitions;
+import com.aether.action.GroupDefinitions;
 import com.aether.advancement.model.AdvancementNodeDef;
 import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.TeamDisbandPolicy;
+import com.aether.objective.ValidationDiagnostic;
+import com.aether.objective.ObjectiveValidator;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.QuestService;
 import org.junit.jupiter.api.Test;
@@ -26,18 +30,23 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DeclarativeLoaderTest {
-    private static Action.Registry testActionRegistry() {
-        var registry = Action.Registry.core().child();
-        registry.registerCondition("gamemode", (_, _) -> true);
-        registry.registerCondition("flag", (_, _) -> true);
-        registry.registerPrefixCompiler("give_item", _ -> _ -> com.aether.action.ActionResult.CONTINUE);
-        registry.registerPrefixCompiler("tell", _ -> _ -> com.aether.action.ActionResult.CONTINUE);
+    private static com.aether.action.ActionRegistry testActionRegistry() {
+        return testActionRegistry((_, _) -> true);
+    }
+
+    private static com.aether.action.ActionRegistry testActionRegistry(
+            java.util.function.BiPredicate<com.aether.action.EvalContext, String> flagEval
+    ) {
+        var registry = com.aether.action.ActionRegistry.createDefault();
+        registry.register(com.aether.action.ConditionType.of(com.aether.action.ActionKeys.of("test", "gamemode"), "player", (_, _) -> true));
+        registry.register(com.aether.action.ConditionType.of(com.aether.action.ActionKeys.of("test", "flag"), "state", flagEval));
+        registry.register(com.aether.action.ActionType.reward(com.aether.action.ActionKeys.of("test", "give_item"), _ -> _ -> com.aether.action.ActionResult.CONTINUE));
         return registry;
     }
 
     @Test
     void tiersAndAttachmentsRetainChainAndOwnership() throws Exception {
-        var loader = new DeclarativeAdvancementLoader(Action.Registry.core());
+        var loader = new DeclarativeAdvancementLoader(com.aether.action.ActionRegistry.createDefault());
         var defaults = DeclarativeAdvancementLoader.Settings.DEFAULT;
         var core = loader.read(new StringReader("""
                 tab: {id: 'aether:journey'}
@@ -71,7 +80,7 @@ class DeclarativeLoaderTest {
         Path root = Path.of("src/main/resources");
         var actions = testActionRegistry();
         var advLoader = new DeclarativeAdvancementLoader(actions);
-        var progressDefs = new ProgressDefinitions(actions, advLoader);
+        var progressDefs = new ProgressDefinitions(actions, new com.aether.objective.ObjectiveParser(actions));
 
         var cfgResult = progressDefs.readConfig(root.resolve("config.yml"));
         assertFalse(cfgResult.hasErrors(), () -> "Config errors: " + cfgResult.errors());
@@ -262,11 +271,9 @@ class DeclarativeLoaderTest {
                     weight: 1.0
                 """, StandardCharsets.UTF_8);
 
-        var actions = testActionRegistry();
-        // Make g_ok=true and g_no=false to verify AND combination on tier_a
-        actions.registerCondition("flag", (_, arg) -> "alpha".equals(arg.trim()));
+        var actions = testActionRegistry((_, arg) -> "alpha".equals(arg.trim()));
         var advLoader = new DeclarativeAdvancementLoader(actions);
-        var defs = new ProgressDefinitions(actions, advLoader);
+        var defs = new ProgressDefinitions(actions, new com.aether.objective.ObjectiveParser(actions));
 
         var cfg = defs.readConfig(dir.resolve("config.yml"));
         assertFalse(cfg.hasErrors(), () -> cfg.errors().toString());
@@ -326,7 +333,7 @@ class DeclarativeLoaderTest {
         assertNotNull(q1.timeWindow());
         assertEquals(Instant.parse("2026-01-01T08:30:00Z"), q1.timeWindow().from());
         assertEquals(Instant.parse("2026-12-31T00:00:00Z"), q1.timeWindow().until());
-        assertEquals(AdvancementNodeDef.ObjectiveGroup.MIN, q1.stages().getFirst().mode());
+        assertEquals(com.aether.objective.ObjectiveGroup.MIN, q1.stages().getFirst().mode());
         assertEquals(1, q1.stages().getFirst().minObjectives());
 
         var q2 = loaded.quests().quests().stream().filter(q -> q.id().equals("q_start_end")).findFirst().orElseThrow();
@@ -359,7 +366,7 @@ class DeclarativeLoaderTest {
         Files.writeString(dir.resolve("quests/pools/bad_pool.yml"), "id: p1\n", StandardCharsets.UTF_8);
 
         var actions = testActionRegistry();
-        var defs = new ProgressDefinitions(actions, new DeclarativeAdvancementLoader(actions));
+        var defs = new ProgressDefinitions(actions, new com.aether.objective.ObjectiveParser(actions));
         var loaded = defs.read(dir, GroupDefinitions.EMPTY);
 
         assertTrue(loaded.hasErrors());
@@ -368,7 +375,7 @@ class DeclarativeLoaderTest {
 
     @Test
     void detectsCyclesAndUnknownTriggers() throws Exception {
-        var loader = new DeclarativeAdvancementLoader(Action.Registry.core());
+        var loader = new DeclarativeAdvancementLoader(com.aether.action.ActionRegistry.createDefault());
         var pack = loader.read(new StringReader("""
                 tab: {id: journey}
                 nodes:
@@ -384,5 +391,86 @@ class DeclarativeLoaderTest {
                 """), "aether", DeclarativeAdvancementLoader.Settings.DEFAULT);
         assertTrue(assertThrows(IllegalArgumentException.class,
                 () -> AdvancementValidator.validate(List.of(missing), _ -> false)).getMessage().contains("Unknown trigger"));
+    }
+
+    @Test
+    void loadsQuestAtomicSubmitInteractiveSpatialAndPapiAndRejectsInvalidParams(@TempDir Path dir) throws Exception {
+        Files.createDirectories(dir.resolve("quests/definitions"));
+        Files.createDirectories(dir.resolve("challenges/tiers"));
+        Files.createDirectories(dir.resolve("challenges/items"));
+
+        Files.writeString(dir.resolve("quests/definitions/q_unified.yml"), """
+                id: q_unified
+                atomic-submit: true
+                stages:
+                  - id: s_atomic
+                    objectives:
+                      - { trigger: 'interactive:submit_item', item: 'minecraft:emerald', target: 4 }
+                      - { trigger: 'interactive:submit_currency', currency: 'coins', target: 100 }
+                      - { trigger: 'interactive:nearby_scan', blocks: { diamond_block: 2 }, radius: 6 }
+                  - id: s_override
+                    atomic-submit: false
+                    objectives:
+                      - { trigger: 'spatial:reach_location', world: 'world', x: 10, y: 64, z: -5, radius: 4 }
+                      - { trigger: 'spatial:enter_region', world: 'world', region: 'spawn_plaza' }
+                      - { trigger: 'builtin:papi', placeholder: '%player_level%', operator: '>=', target: 5 }
+                      - { trigger: 'interactive:checkmark' }
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(dir.resolve("quests/definitions/q_bad_spatial.yml"), """
+                id: q_bad_spatial
+                stages:
+                  - id: s_bad
+                    objectives:
+                      - { trigger: 'spatial:reach_location', world: 'world', radius: 5 }
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(dir.resolve("challenges/tiers/t1.yml"), "id: t1\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("challenges/items/c_bad_interactive.yml"), """
+                id: c_bad_interactive
+                tier: t1
+                objectives:
+                  - { trigger: 'interactive:submit_item', target: 5 }
+                """, StandardCharsets.UTF_8);
+
+        var actions = testActionRegistry();
+        var defs = new ProgressDefinitions(actions, new com.aether.objective.ObjectiveParser(actions));
+        var loaded = defs.read(dir, "aetherquests", GroupDefinitions.EMPTY, ZoneOffset.UTC);
+        // Invalid interactive:submit_item (missing item) is caught at YAML parse time
+        assertEquals(1, loaded.errors().size(), () -> "Expected only c_bad_interactive error, got: " + loaded.errors());
+        assertTrue(loaded.errors().getFirst().source().contains("c_bad_interactive"),
+                () -> "Unexpected error source: " + loaded.errors().getFirst());
+
+        var unified = loaded.quests().quests().stream().filter(q -> q.id().equals("q_unified")).findFirst().orElseThrow();
+        assertTrue(unified.stages().get(0).atomicSubmit(), "Stage should inherit quest-level atomic-submit=true");
+        assertFalse(unified.stages().get(1).atomicSubmit(), "Stage-level atomic-submit=false should override quest default");
+
+        // Validating unified quest objectives via ObjectiveValidator succeeds cleanly
+        var okErrors = new java.util.ArrayList<ValidationDiagnostic>();
+        var scanners = new java.util.HashMap<com.aether.objective.ObjectiveSpec, com.aether.objective.NearbyBlockScanner>();
+        for (var stage : unified.stages()) {
+            for (var obj : stage.objectives()) {
+                ObjectiveValidator.validate("q_unified", stage.id(), obj, _ -> true, okErrors, scanners);
+            }
+        }
+        assertTrue(okErrors.isEmpty(), () -> "Unexpected errors: " + okErrors);
+        assertEquals(1, scanners.size(), "NearbyBlockScanner must be compiled for interactive:nearby_scan");
+
+        // Invalid spatial params rejected by unified ObjectiveValidator
+        var badQuest = loaded.quests().quests().stream().filter(q -> q.id().equals("q_bad_spatial")).findFirst().orElseThrow();
+        var spatialErrors = new java.util.ArrayList<ValidationDiagnostic>();
+        ObjectiveValidator.validate("q_bad_spatial", "s_bad", badQuest.stages().getFirst().objectives().getFirst(),
+                _ -> true, spatialErrors, null);
+        assertFalse(spatialErrors.isEmpty(), "Missing x/y/z in spatial:reach_location must be rejected");
+
+        // Invalid programmatic interactive:submit_item (missing item) also rejected by ObjectiveValidator
+        var badItemObj = new com.aether.objective.ObjectiveSpec(
+                com.aether.objective.InteractiveTriggerChannel.SUBMIT_ITEM,
+                com.aether.action.ConditionExpr.ALWAYS_TRUE, 5,
+                com.aether.objective.ObjectiveMode.INCREMENTAL, Map.of(),
+                com.aether.trigger.filter.AntiAbusePolicy.DEFAULT);
+        var itemErrors = new java.util.ArrayList<ValidationDiagnostic>();
+        ObjectiveValidator.validate("c_bad_interactive", "objectives[0]", badItemObj, _ -> true, itemErrors, null);
+        assertFalse(itemErrors.isEmpty(), "Missing item in interactive:submit_item must be rejected");
     }
 }

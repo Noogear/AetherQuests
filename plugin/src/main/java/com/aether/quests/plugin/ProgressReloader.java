@@ -5,7 +5,7 @@ import com.aether.advancement.config.AdvancementPack;
 import com.aether.advancement.config.AdvancementValidator;
 import com.aether.advancement.config.DeclarativeAdvancementLoader;
 import com.aether.advancement.config.DeclarativeAdvancementLoader.Settings;
-import com.aether.advancement.config.ValidationDiagnostic;
+import com.aether.objective.ValidationDiagnostic;
 import com.aether.advancement.model.AdvancementNodeDef.ClaimMode;
 import com.aether.config.core.ConfigManager;
 import com.aether.config.diagnostic.DiagnosticSeverity;

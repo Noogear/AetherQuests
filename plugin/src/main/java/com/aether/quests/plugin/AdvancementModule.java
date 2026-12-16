@@ -1,6 +1,9 @@
 package com.aether.quests.plugin;
 
+import com.aether.action.ActionKeys;
 import com.aether.action.ActionResult;
+import com.aether.action.ActionType;
+import com.aether.action.meta.ParamSpec;
 import com.aether.advancement.AdvancementEngine;
 import com.aether.advancement.AdvancementService;
 import com.aether.advancement.AdvancementUiOpener;
@@ -23,6 +26,7 @@ import com.aether.quests.plugin.ui.AdvancementCommandRegistrar;
 import com.aether.runtime.hub.AetherServiceHub;
 import com.aether.text.TagArgs;
 import com.aether.trigger.TriggerService;
+import com.aether.trigger.meta.StudioManifestExporter;
 import net.kyori.adventure.text.Component;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.HandlerList;
@@ -80,15 +84,16 @@ final class AdvancementModule {
         var state = triggers.installState(host, db);
         SavedItems savedItems = hub.track(host, new SavedItems(root));
         var actions = triggers.actions().registry();
-        var advLoader = new DeclarativeAdvancementLoader(actions);
-        var progressDefs = new ProgressDefinitions(actions, advLoader);
-
-        var initialConfigResult = progressDefs.readConfig(root.resolve("config.yml"));
+        var probeDefs = new ProgressDefinitions(actions, new com.aether.objective.ObjectiveParser(actions, triggers.bus()));
+        var initialConfigResult = probeDefs.readConfig(root.resolve("config.yml"));
         if (initialConfigResult.hasErrors()) {
             host.getSLF4JLogger().warn("Errors in config.yml (falling back to defaults where needed):\n{}",
                     new ValidationReport(initialConfigResult.errors(), List.of()).formatSummary());
         }
         ProgressDefinitions.PluginConfig initialConfig = initialConfigResult.config();
+        var advLoader = new DeclarativeAdvancementLoader(actions, triggers.bus(), initialConfig.ignoredGameModes());
+        var progressDefs = new ProgressDefinitions(actions,
+                new com.aether.objective.ObjectiveParser(actions, triggers.bus(), initialConfig.ignoredGameModes()));
 
         AdvancementEngine engine = hub.track(host, new AdvancementEngine(host, db, messages));
         hub.bindEngine(host, AdvancementService.class, engine);
@@ -102,9 +107,10 @@ final class AdvancementModule {
         hub.bindEngine(host, AdvancementUiOpener.class, ui);
         hub.bindEngine(host, ProgressUiOpener.class, ui);
 
-        hub.track(host, actions.registerPrefixCompiler("open_dialog", payload ->
+        hub.track(host, actions.register(ActionType.feedback(ActionKeys.of(host, "open_dialog"), payload ->
                 ctx -> ctx.player() != null && ui.openDialog(ctx.player(), ctx.expand(payload), ctx.variables())
-                        ? ActionResult.CONTINUE : ActionResult.fail("DIALOG_MISSING", null)));
+                        ? ActionResult.CONTINUE : ActionResult.fail("DIALOG_MISSING", null),
+                ParamSpec.ref("dialog", true, "dialog"))));
 
         ProgressReloader reloader = new ProgressReloader(
                 host,
@@ -160,6 +166,25 @@ final class AdvancementModule {
         hub.track(host, ProgressPlaceholders.bind(host, expansion, state, triggers.scopes(), engine, modes));
 
         new AdvancementCommandRegistrar(host, engine, ui, root, savedItems, modes, reloader).register();
+
+        Listener manifestListener = new Listener() {
+            @EventHandler
+            public void onServerLoaded(ServerLoadEvent event) {
+                HandlerList.unregisterAll(this);
+                new com.aether.runtime.scheduler.AetherScheduler(host).runAsync(() -> {
+                    try {
+                        StudioManifestExporter.export(host, root, triggers, b -> {
+                            savedItems.snapshot().forEach(b::addSavedItem);
+                            b.putExtra("scopes", List.of("PLAYER", "ISLAND", "TEAM", "SERVER"));
+                        });
+                    } catch (Exception error) {
+                        host.getSLF4JLogger().warn("Failed to export .aether-studio/manifest.json", error);
+                    }
+                });
+            }
+        };
+        host.getServer().getPluginManager().registerEvents(manifestListener, host);
+        scope.track(() -> HandlerList.unregisterAll(manifestListener));
     }
 
     private static ProgressFeedbackHud.HudRenderer hudRenderer(MessageBundle messages) {

@@ -4,7 +4,8 @@ import com.aether.action.ConditionExpr;
 import com.aether.action.ReactionPlan;
 import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.TeamDisbandPolicy;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.SubmitOutcome;
 import com.aether.runtime.hub.AetherServiceHub;
 import com.aether.runtime.hub.AetherServices;
 import com.aether.text.placeholder.registry.CompiledExpansion;
@@ -133,31 +134,6 @@ public interface ChallengeService {
     ) {
         public View {
             objectiveProgress = objectiveProgress == null ? List.of() : List.copyOf(objectiveProgress);
-        }
-    }
-
-    record SubmitOutcome(boolean success, int completedTimes, int overflowCount, String reason) {
-        public static final String REASON_OK = "OK";
-        public static final String REASON_LOCKED = "LOCKED";
-        public static final String REASON_DISABLED = "DISABLED";
-        public static final String REASON_DENIED = "DENIED";
-        public static final String REASON_COOLDOWN = "COOLDOWN";
-        public static final String REASON_MAX_TIMES = "MAX_TIMES";
-        public static final String REASON_INSUFFICIENT = "INSUFFICIENT";
-        public static final String REASON_ONLINE_RATIO = "ONLINE_RATIO";
-        public static final String REASON_CONTRIBUTE_DENIED = "CONTRIBUTE_DENIED";
-        public static final String REASON_INVALID = "INVALID";
-
-        public SubmitOutcome {
-            reason = reason == null ? REASON_INVALID : reason;
-        }
-
-        public static SubmitOutcome ok(int completedTimes, int overflowCount) {
-            return new SubmitOutcome(true, completedTimes, overflowCount, REASON_OK);
-        }
-
-        public static SubmitOutcome fail(String reason) {
-            return new SubmitOutcome(false, 0, 0, reason);
         }
     }
 

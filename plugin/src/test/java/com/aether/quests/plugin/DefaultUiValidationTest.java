@@ -80,11 +80,17 @@ class DefaultUiValidationTest {
         assertTrue(questsSchema.contains("\"from\""));
         assertTrue(questsSchema.contains("\"until\""));
         assertTrue(questsSchema.contains("\"time-window\""));
+        assertTrue(questsSchema.contains("\"atomic-submit\""));
+        assertTrue(questsSchema.contains("\"currency\""));
+        assertTrue(questsSchema.contains("\"radius\""));
+        assertTrue(questsSchema.contains("\"world\""));
 
         String challengesSchema = Files.readString(schemaDir.resolve("challenges.schema.json"), StandardCharsets.UTF_8);
         assertTrue(challengesSchema.contains("\"locked-icon\""));
         assertTrue(challengesSchema.contains("\"atomic-submit\""));
         assertTrue(challengesSchema.contains("\"leave-policy\""));
+        assertTrue(challengesSchema.contains("\"world\""));
+        assertTrue(challengesSchema.contains("\"region\""));
     }
 
     private static Set<String> flattenLeafKeys(Path file) throws Exception {

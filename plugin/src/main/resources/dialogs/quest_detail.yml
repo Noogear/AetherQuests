@@ -4,6 +4,7 @@ body:
   detail: '{quest_detail}'
   status: '<lang:quest.dialog-status>'
   stage: '<lang:quest.dialog-stage>'
+  objectives: '<lang:quest.dialog-objectives>'
   progress: '<lang:advancement.progress>'
   remaining:
     type: text
@@ -14,6 +15,10 @@ buttons:
     label: '<lang:quest.accept>'
     condition: '{can_start} == true'
     actions: ['call: quest:start']
+  submit:
+    label: '<lang:quest.submit>'
+    condition: '{interactive} == true'
+    actions: ['call: quest:submit']
   pin:
     label: '<lang:quest.pin>'
     actions: ['call: quest:pin']

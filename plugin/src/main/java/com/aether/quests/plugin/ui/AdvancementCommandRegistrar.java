@@ -57,6 +57,7 @@ public final class AdvancementCommandRegistrar {
 
     record Token(String value) {}
     record ParsedPinRef(PinKind kind, String id) {}
+    record ParsedSubmit(@Nullable TargetKind kind, String id, int times) {}
     record ParsedSetAdd(@Nullable Integer objectiveIndex, double amount) {}
     record ParsedResetTail(@Nullable TargetKind kind, @Nullable String id, boolean includeClaims) {}
     record ScopeTarget(ScopeType scope, String rawSubject) {}
@@ -126,6 +127,13 @@ public final class AdvancementCommandRegistrar {
                 Bukkit.getOnlinePlayers().stream().map(Player::getName).toList()));
         commands.registerSuggester(OWNER, "views", SuggestionSource.staticStrings(
                 "overview", "achievements", "challenges", "quests", "daily", "claim-box", "leaderboard"));
+        commands.registerSuggester(OWNER, "submit-refs", SuggestionSource.strings(_ -> {
+            var choices = new ArrayList<String>();
+            for (var def : challenges.definitions()) choices.add("chl:" + def.id());
+            for (var def : quests.definitions()) choices.add("qst:" + def.id());
+            for (String id : engine.catalog().nodes().keySet()) choices.add("adv:" + id);
+            return choices;
+        }));
         commands.registerSuggester(OWNER, "challenges", SuggestionSource.strings(_ ->
                 challenges.definitions().stream().map(ChallengeService.Definition::id).toList()));
         commands.registerSuggester(OWNER, "submit-times", SuggestionSource.staticStrings("1", "5", "10", "max"));
@@ -224,26 +232,34 @@ public final class AdvancementCommandRegistrar {
         @Sub("submit")
         public void submit(
                 CommandSender sender,
-                @Arg(value = "id", suggest = "challenges") Token id,
-                @Arg(value = "times", optional = true, suggest = "submit-times") @Nullable Token timesToken
+                @Arg(value = "args", greedy = true, suggest = "submit-refs") String rawArgs
         ) {
-            int times = 1;
-            if (timesToken != null && !timesToken.value().isBlank()) {
-                String raw = timesToken.value().trim();
-                if ("max".equalsIgnoreCase(raw)) {
-                    times = 0;
-                } else {
-                    try {
-                        times = Integer.parseInt(raw);
-                        if (times < 1) throw new NumberFormatException();
-                    } catch (NumberFormatException error) {
-                        messages.sendArgs(sender, "advancement.invalid-command");
+            ParsedSubmit parsed;
+            try {
+                parsed = parseSubmitArgs(rawArgs);
+            } catch (IllegalArgumentException invalid) {
+                messages.sendArgs(sender, "advancement.invalid-command");
+                return;
+            }
+            self(sender, player -> {
+                TargetKind kind = parsed.kind();
+                String id = parsed.id();
+                if (kind == null) {
+                    if (challenges.definition(id) != null) kind = TargetKind.CHL;
+                    else if (quests.definition(id) != null) kind = TargetKind.QST;
+                    else if (engine.catalog().nodes().containsKey(id)) kind = TargetKind.ADV;
+                    else {
+                        messages.sendArgs(player, "advancement.unknown-node");
                         return;
                     }
                 }
-            }
-            int finalTimes = times;
-            self(sender, player -> ui.sendChallengeSubmitFeedback(player, challenges.submit(player, id.value(), finalTimes)));
+                var outcome = switch (kind) {
+                    case ADV -> engine.submit(player, id);
+                    case CHL -> challenges.submit(player, id, parsed.times());
+                    case QST -> quests.submit(player, id);
+                };
+                ui.sendSubmitFeedback(player, outcome);
+            });
         }
 
         @Sub("quest start")
@@ -252,6 +268,11 @@ public final class AdvancementCommandRegistrar {
                 boolean ok = quests.start(player, id.value());
                 messages.sendArgs(player, ok ? "quest.started" : "quest.denied");
             });
+        }
+
+        @Sub("quest submit")
+        public void questSubmit(CommandSender sender, @Arg(value = "id", suggest = "quests") Token id) {
+            self(sender, player -> ui.sendSubmitFeedback(player, quests.submit(player, id.value())));
         }
 
         @Sub("quest cancel")
@@ -400,6 +421,69 @@ public final class AdvancementCommandRegistrar {
             case "tier" -> GroupKind.TIER;
             case "category", "cat" -> GroupKind.CATEGORY;
             default -> throw new IllegalArgumentException("Expected tab|tier|category, got: " + raw);
+        };
+    }
+
+    static ParsedSubmit parseSubmitArgs(String raw) {
+        List<String> tokens = tokenize(raw);
+        if (tokens.isEmpty() || tokens.size() > 3) {
+            throw new IllegalArgumentException("Expected [<adv|chl|qst>] <id> [times|max]");
+        }
+        TargetKind kind = null;
+        String id;
+        String timesRaw = null;
+
+        String first = tokens.getFirst();
+        TargetKind explicitKind = tryParseTargetKind(first);
+        if (explicitKind != null && tokens.size() >= 2) {
+            kind = explicitKind;
+            id = tokens.get(1);
+            if (tokens.size() == 3) timesRaw = tokens.get(2);
+        } else {
+            if (tokens.size() == 3) {
+                throw new IllegalArgumentException("Unexpected extra argument in submit command");
+            }
+            if (first.regionMatches(true, 0, "adv:", 0, 4)) {
+                kind = TargetKind.ADV;
+                id = first.substring(4);
+            } else if (first.regionMatches(true, 0, "chl:", 0, 4)) {
+                kind = TargetKind.CHL;
+                id = first.substring(4);
+            } else if (first.regionMatches(true, 0, "qst:", 0, 4)) {
+                kind = TargetKind.QST;
+                id = first.substring(4);
+            } else {
+                id = first;
+            }
+            if (tokens.size() == 2) timesRaw = tokens.get(1);
+        }
+        id = id.trim();
+        if (id.isEmpty()) throw new IllegalArgumentException("Missing submit target ID");
+
+        int times = 1;
+        if (timesRaw != null && !timesRaw.isBlank()) {
+            String trimmed = timesRaw.trim();
+            if ("max".equalsIgnoreCase(trimmed)) {
+                times = 0;
+            } else {
+                try {
+                    times = Integer.parseInt(trimmed);
+                    if (times < 1) throw new NumberFormatException();
+                } catch (NumberFormatException error) {
+                    throw new IllegalArgumentException("Invalid submit count: " + timesRaw);
+                }
+            }
+        }
+        return new ParsedSubmit(kind, id, times);
+    }
+
+    private static @Nullable TargetKind tryParseTargetKind(String raw) {
+        if (raw == null) return null;
+        return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+            case "adv", "advancement", "achievement" -> TargetKind.ADV;
+            case "chl", "challenge" -> TargetKind.CHL;
+            case "qst", "quest" -> TargetKind.QST;
+            default -> null;
         };
     }
 

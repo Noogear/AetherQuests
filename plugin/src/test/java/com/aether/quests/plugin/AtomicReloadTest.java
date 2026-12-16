@@ -5,7 +5,7 @@ import com.aether.advancement.AdvancementService;
 import com.aether.advancement.config.AdvancementPack;
 import com.aether.advancement.config.AdvancementValidator;
 import com.aether.advancement.config.DeclarativeAdvancementLoader;
-import com.aether.advancement.config.ValidationDiagnostic;
+import com.aether.objective.ValidationDiagnostic;
 import com.aether.config.core.ConfigManager;
 import com.aether.config.paper.MessageBundle;
 import com.aether.config.yaml.YamlFormat;
@@ -92,12 +92,12 @@ class AtomicReloadTest {
                 .defaultLocale(Locale.SIMPLIFIED_CHINESE)
                 .load();
 
-        var actions = Action.Registry.core().child();
-        actions.registerCondition("gamemode", (_, _) -> true);
-        actions.registerPrefixCompiler("give_item", _ -> _ -> com.aether.action.ActionResult.CONTINUE);
+        var actions = com.aether.action.ActionRegistry.createDefault();
+        actions.register(com.aether.action.ConditionType.of(com.aether.action.ActionKeys.of("test", "gamemode"), "player", (_, _) -> true));
+        actions.register(com.aether.action.ActionType.reward(com.aether.action.ActionKeys.of("test", "give_item"), _ -> _ -> com.aether.action.ActionResult.CONTINUE));
 
         var advLoader = new DeclarativeAdvancementLoader(actions);
-        var progressDefs = new ProgressDefinitions(actions, advLoader);
+        var progressDefs = new ProgressDefinitions(actions, new com.aether.objective.ObjectiveParser(actions));
 
         var host = (Plugin) Proxy.newProxyInstance(Plugin.class.getClassLoader(), new Class<?>[]{Plugin.class},
                 (proxy, method, args) -> switch (method.getName()) {

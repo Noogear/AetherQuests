@@ -1,14 +1,16 @@
 package com.aether.quests.engine;
 
+import com.aether.objective.ObjectiveGroup;
+
 import com.aether.action.ConditionExpr;
 import com.aether.action.ReactionPlan;
 import com.aether.advancement.AdvancementService;
 import com.aether.advancement.model.AdvancementNodeDef;
 import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.TeamDisbandPolicy;
-import com.aether.advancement.objective.InteractiveTriggerChannel;
-import com.aether.advancement.objective.ObjectiveMode;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.InteractiveTriggerChannel;
+import com.aether.objective.ObjectiveMode;
+import com.aether.objective.ObjectiveSpec;
 import com.aether.advancement.storage.AdvancementStorage;
 import com.aether.packet.advancement.AdvancementFrame;
 import com.aether.quests.api.ChallengeService;
@@ -52,7 +54,7 @@ class ProgressFeedbackHudTest {
                     List.of(new QuestService.Stage("s0",
                             List.of(new ObjectiveSpec("vanilla:entity_kill", ConditionExpr.ALWAYS_TRUE, 20,
                                     ObjectiveMode.INCREMENTAL, Map.of(), TestKit.NO_ABUSE)),
-                            AdvancementNodeDef.ObjectiveGroup.ALL, 1, ReactionPlan.EMPTY, "Hunt", "")),
+                            com.aether.objective.ObjectiveGroup.ALL, 1, ReactionPlan.EMPTY, "Hunt", "")),
                     false, true, true, 0L, null, false, 0L, 10, ConditionExpr.ALWAYS_TRUE,
                     ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY,
                     "Mob Hunter", "", "iron_sword", true);

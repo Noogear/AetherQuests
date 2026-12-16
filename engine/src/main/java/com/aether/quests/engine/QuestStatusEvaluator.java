@@ -1,7 +1,8 @@
 package com.aether.quests.engine;
 
 import com.aether.action.ConditionExpr;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveEvaluator;
+import com.aether.objective.ObjectiveSpec;
 import com.aether.quests.api.QuestService.Category;
 import com.aether.quests.api.QuestService.Definition;
 import com.aether.quests.api.QuestService.Pool;
@@ -182,21 +183,11 @@ final class QuestStatusEvaluator {
     }
 
     static boolean stageSatisfied(Stage stage, List<Double> criteria) {
-        int needed = switch (stage.mode()) {
-            case ALL -> stage.objectives().size();
-            case ANY -> 1;
-            case MIN -> stage.minObjectives();
-        };
-        return ProgressModes.satisfied(stage.objectives(), criteria) >= needed;
+        return ObjectiveEvaluator.goalsMet(stage.objectives(), criteria, stage.mode(), stage.minObjectives());
     }
 
     static double sumCriteria(List<ObjectiveSpec> objectives, List<Double> criteria) {
-        double sum = 0.0;
-        for (int i = 0; i < objectives.size(); i++) {
-            double v = i < criteria.size() ? criteria.get(i) : 0.0;
-            sum += Math.min(v, objectives.get(i).target());
-        }
-        return sum;
+        return ObjectiveEvaluator.sumCriteria(objectives, criteria);
     }
 
     private int resolveCategoryLimit(Category cat, @Nullable Player player) {

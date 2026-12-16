@@ -78,6 +78,49 @@ class CommandArgumentTest {
     }
 
     @Test
+    void parsesUnifiedSubmitArgumentsAcrossAllThreeModes() {
+        var bare = AdvancementCommandRegistrar.parseSubmitArgs("wheat_bundle");
+        assertNull(bare.kind());
+        assertEquals("wheat_bundle", bare.id());
+        assertEquals(1, bare.times());
+
+        var bareMax = AdvancementCommandRegistrar.parseSubmitArgs("wheat_bundle max");
+        assertNull(bareMax.kind());
+        assertEquals("wheat_bundle", bareMax.id());
+        assertEquals(0, bareMax.times());
+
+        var prefixedChl = AdvancementCommandRegistrar.parseSubmitArgs("chl:wheat_bundle 5");
+        assertEquals(TargetKind.CHL, prefixedChl.kind());
+        assertEquals("wheat_bundle", prefixedChl.id());
+        assertEquals(5, prefixedChl.times());
+
+        var prefixedQst = AdvancementCommandRegistrar.parseSubmitArgs("qst:daily:supply");
+        assertEquals(TargetKind.QST, prefixedQst.kind());
+        assertEquals("daily:supply", prefixedQst.id());
+        assertEquals(1, prefixedQst.times());
+
+        var prefixedAdv = AdvancementCommandRegistrar.parseSubmitArgs("adv:aether:supplies");
+        assertEquals(TargetKind.ADV, prefixedAdv.kind());
+        assertEquals("aether:supplies", prefixedAdv.id());
+        assertEquals(1, prefixedAdv.times());
+
+        var explicitTwo = AdvancementCommandRegistrar.parseSubmitArgs("qst angler");
+        assertEquals(TargetKind.QST, explicitTwo.kind());
+        assertEquals("angler", explicitTwo.id());
+        assertEquals(1, explicitTwo.times());
+
+        var explicitThree = AdvancementCommandRegistrar.parseSubmitArgs("chl wheat_bundle max");
+        assertEquals(TargetKind.CHL, explicitThree.kind());
+        assertEquals("wheat_bundle", explicitThree.id());
+        assertEquals(0, explicitThree.times());
+
+        assertThrows(IllegalArgumentException.class, () -> AdvancementCommandRegistrar.parseSubmitArgs(""));
+        assertThrows(IllegalArgumentException.class, () -> AdvancementCommandRegistrar.parseSubmitArgs("wheat_bundle 0"));
+        assertThrows(IllegalArgumentException.class, () -> AdvancementCommandRegistrar.parseSubmitArgs("qst:"));
+        assertThrows(IllegalArgumentException.class, () -> AdvancementCommandRegistrar.parseSubmitArgs("a b c d"));
+    }
+
+    @Test
     void parsesPinReferences() {
         assertEquals(PinKind.CLEAR, AdvancementCommandRegistrar.parsePinRef("clear").kind());
         assertEquals(PinKind.CLEAR, AdvancementCommandRegistrar.parsePinRef("CLEAR").kind());

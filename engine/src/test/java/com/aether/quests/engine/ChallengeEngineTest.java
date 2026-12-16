@@ -1,24 +1,32 @@
 package com.aether.quests.engine;
 
+import com.aether.objective.ValidationDiagnostic;
+
 import com.aether.action.Action;
 import com.aether.action.ActionResult;
 import com.aether.action.ConditionExpr;
 import com.aether.action.EvalContext;
 import com.aether.action.ReactionPlan;
 import com.aether.action.ReactionSpec;
-import com.aether.advancement.delivery.ItemReward;
+import com.aether.action.delivery.ItemReward;
 import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.TeamDisbandPolicy;
-import com.aether.advancement.objective.InteractiveTriggerChannel;
-import com.aether.advancement.objective.ObjectiveMode;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.InteractiveTriggerChannel;
+import com.aether.objective.ObjectiveMode;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.PapiObjective;
+import com.aether.objective.SubmitOutcome;
 import com.aether.advancement.scope.TeamAdvancementPolicy;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.ChallengeService.Definition;
 import com.aether.quests.api.ChallengeService.Pack;
-import com.aether.quests.api.ChallengeService.SubmitOutcome;
 import com.aether.quests.api.ChallengeService.Tier;
+import com.aether.text.AetherText;
+import com.aether.text.placeholder.ExternalPlaceholderBackend;
 import com.aether.text.placeholder.registry.AetherPlaceholderHub;
+import com.aether.trigger.builtin.RepetitiveChannel;
+import com.aether.trigger.builtin.SpatialRegionChannel;
+import com.aether.trigger.bus.TriggerSignal;
 import com.aether.trigger.filter.AntiAbusePolicy;
 import com.aether.trigger.scope.ScopeProvider;
 import com.aether.trigger.scope.ScopeType;
@@ -42,13 +50,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class ChallengeEngineTest {
 
     private static ReactionPlan countAction(TestKit.Harness h, String prefix, AtomicInteger counter) {
-        h.actions.registry().registerPrefix(prefix, (_, _) -> counter.incrementAndGet());
+        h.actions.registry().register(com.aether.action.ActionType.simple(
+                com.aether.action.ActionKeys.of("test", prefix),
+                com.aether.action.meta.ActionRole.CUSTOM,
+                (_, _) -> counter.incrementAndGet()));
         return ReactionPlan.compile(List.of(new ReactionSpec.ActionLine(prefix + ": ok")), h.actions.registry());
     }
 
     private static ReactionPlan stubItemReward(TestKit.Harness h, String prefix, Material mat, int qty) {
-        h.actions.registry().registerPrefixCompiler(prefix, _ ->
-                (ItemReward) _ -> new TestKit.StubItemStack(mat, qty));
+        h.actions.registry().register(com.aether.action.ActionType.reward(
+                com.aether.action.ActionKeys.of("test", prefix),
+                _ -> (ItemReward) _ -> new TestKit.StubItemStack(mat, qty)));
         return ReactionPlan.compile(List.of(new ReactionSpec.ActionLine(prefix + ": 1")), h.actions.registry());
     }
 
@@ -298,6 +310,101 @@ class ChallengeEngineTest {
             var act = h.actions.registry().compile("complete_challenge: solo_offline");
             assertEquals(ActionResult.CONTINUE, act.execute(EvalContext.of(h.plugin, player.proxy)));
             assertEquals(1, h.modes.challenges().view(playerId, "solo_offline").completions());
+        }
+    }
+
+    @Test
+    void incrementalPartialSubmitSpatialIsolationAndPapiPollingOnChallenges(@TempDir Path dir) throws Exception {
+        try (var h = new TestKit.Harness(dir, ProgressModes.Config.DEFAULT, 1_000_000L)) {
+            var engine = h.modes.challenges();
+            var player = new TestKit.MockPlayer(UUID.randomUUID(), "Explorer", 9);
+
+            // 1. Incremental non-atomic challenge returns REASON_PROGRESSED on partial hand-in
+            var partialItem = new Definition("inc_wheat", "core", "", ScopeType.PLAYER,
+                    List.of(new ObjectiveSpec(InteractiveTriggerChannel.SUBMIT_ITEM, ConditionExpr.ALWAYS_TRUE,
+                            10, ObjectiveMode.INCREMENTAL, Map.of("item", "minecraft:wheat", "consume", true), TestKit.NO_ABUSE)),
+                    false, false, 1, 0L, 10,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ConditionExpr.ALWAYS_TRUE, 0.0,
+                    MemberLeavePolicy.KEEP, TeamDisbandPolicy.RESET, "Inc Wheat", "", "wheat", true);
+
+            // 2. Two spatial challenges in the SAME world: TriggerSignal.OBJECTIVE must isolate them!
+            var spatialA = new Definition("visit_a", "core", "", ScopeType.PLAYER,
+                    List.of(new ObjectiveSpec(SpatialRegionChannel.REACH, ConditionExpr.ALWAYS_TRUE, 1,
+                            ObjectiveMode.INCREMENTAL, Map.of("world", "world", "x", 0, "y", 64, "z", 0, "radius", 8), TestKit.NO_ABUSE)),
+                    false, false, 1, 0L, 5,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ConditionExpr.ALWAYS_TRUE, 0.0,
+                    MemberLeavePolicy.KEEP, TeamDisbandPolicy.RESET, "Visit A", "", "compass", true);
+            var spatialB = new Definition("visit_b", "core", "", ScopeType.PLAYER,
+                    List.of(new ObjectiveSpec(SpatialRegionChannel.REACH, ConditionExpr.ALWAYS_TRUE, 1,
+                            ObjectiveMode.INCREMENTAL, Map.of("world", "world", "x", 500, "y", 64, "z", 500, "radius", 8), TestKit.NO_ABUSE)),
+                    false, false, 1, 0L, 5,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ConditionExpr.ALWAYS_TRUE, 0.0,
+                    MemberLeavePolicy.KEEP, TeamDisbandPolicy.RESET, "Visit B", "", "compass", true);
+
+            // 3. PAPI challenge (STATEFUL_VALUE) driven by repetitive:player polling
+            var papiChl = new Definition("papi_score", "core", "", ScopeType.PLAYER,
+                    List.of(new ObjectiveSpec(PapiObjective.ID, ConditionExpr.ALWAYS_TRUE, 50,
+                            ObjectiveMode.STATEFUL_VALUE, Map.of("placeholder", "%test_score%"), TestKit.NO_ABUSE)),
+                    false, false, 1, 0L, 15,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ConditionExpr.ALWAYS_TRUE, 0.0,
+                    MemberLeavePolicy.KEEP, TeamDisbandPolicy.RESET, "PAPI Score", "", "book", true);
+
+            // Invalid spatial params must fail validation cleanly
+            var badSpatial = new Definition("bad_spatial", "core", "", ScopeType.PLAYER,
+                    List.of(new ObjectiveSpec(SpatialRegionChannel.REACH, ConditionExpr.ALWAYS_TRUE, 1,
+                            ObjectiveMode.INCREMENTAL, Map.of("world", "world", "x", 0, "y", 64, "z", 0, "radius", -5), TestKit.NO_ABUSE)),
+                    false, false, 1, 0L, 5,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY, ReactionPlan.EMPTY,
+                    ReactionPlan.EMPTY, ReactionPlan.EMPTY, ConditionExpr.ALWAYS_TRUE, 0.0,
+                    MemberLeavePolicy.KEEP, TeamDisbandPolicy.RESET, "Bad", "", "barrier", true);
+            assertFalse(engine.validatePack(new Pack(List.of(), List.of(badSpatial)), Set.of()).ok());
+
+            assertEquals(0, h.bus.demand(RepetitiveChannel.PLAYER));
+            engine.registerPack(h.plugin, "unified", new Pack(List.of(), List.of(partialItem, spatialA, spatialB, papiChl)));
+            assertTrue(h.bus.demand(RepetitiveChannel.PLAYER) > 0);
+
+            // Incremental partial submit: 4/10 -> REASON_PROGRESSED, then 6/10 -> REASON_OK!
+            player.inventory.slots[0] = new TestKit.StubItemStack(Material.WHEAT, 4);
+            var partial = engine.submit(player.proxy, "inc_wheat", 1);
+            assertTrue(partial.success());
+            assertTrue(partial.progressed());
+            assertEquals(0, partial.completedTimes());
+            assertEquals(SubmitOutcome.REASON_PROGRESSED, partial.reason());
+            assertEquals(4.0, engine.view(player.id, "inc_wheat").current());
+
+            player.inventory.slots[0] = new TestKit.StubItemStack(Material.WHEAT, 6);
+            var done = engine.submit(player.proxy, "inc_wheat", 1);
+            assertTrue(done.success());
+            assertEquals(1, done.completedTimes());
+            assertEquals(SubmitOutcome.REASON_OK, done.reason());
+
+            // Spatial signal targeted at chl:visit_a/0 MUST only complete visit_a, NEVER visit_b!
+            h.bus.publish(SpatialRegionChannel.REACH, player.proxy, Map.of(TriggerSignal.OBJECTIVE, "chl:visit_a/0"), 1.0);
+            assertEquals(1, engine.view(player.id, "visit_a").completions());
+            assertEquals(0, engine.view(player.id, "visit_b").completions());
+
+            // PAPI evaluation via repetitive:player
+            var score = new AtomicInteger(20);
+            ExternalPlaceholderBackend backend = (_, id, params) ->
+                    "test".equals(id) && "score".equals(params) ? Integer.toString(score.get()) : null;
+            AetherText.withPlaceholderBackend(backend, () -> {
+                h.bus.publish(RepetitiveChannel.PLAYER, player.proxy, Map.of(), 1.0);
+                assertEquals(20.0, engine.view(player.id, "papi_score").current());
+                assertEquals(0, engine.view(player.id, "papi_score").completions());
+
+                score.set(50);
+                h.bus.publish(RepetitiveChannel.PLAYER, player.proxy, Map.of(), 1.0);
+                assertEquals(1, engine.view(player.id, "papi_score").completions());
+                return null;
+            });
+
+            // Disabling the PAPI challenge drops repetitive:player demand back to 0!
+            engine.setEnabledOverride("papi_score", false);
+            assertEquals(0, h.bus.demand(RepetitiveChannel.PLAYER));
         }
     }
 }

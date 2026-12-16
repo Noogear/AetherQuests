@@ -165,6 +165,10 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
         return items.keySet().stream().sorted().toList();
     }
 
+    public Map<String, ItemStack> snapshot() {
+        return items;
+    }
+
     private void write(Map<String, ItemStack> next) throws IOException {
         Map<String, Object> serialized = new LinkedHashMap<>();
         next.forEach((id, item) -> serialized.put(id, Base64.getEncoder().encodeToString(serializer.serialize(item))));

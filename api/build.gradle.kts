@@ -4,6 +4,7 @@ plugins {
 
 dependencies {
     compileOnlyApi(libs.aether.action)
+    compileOnlyApi(libs.aether.objective)
     compileOnlyApi(libs.aether.advancement)
     compileOnlyApi(libs.aether.runtime)
     compileOnlyApi(libs.aether.trigger)

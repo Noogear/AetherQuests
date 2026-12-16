@@ -1,7 +1,12 @@
 package com.aether.quests.engine;
 
-import com.aether.advancement.config.ValidationDiagnostic;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.ValidationDiagnostic;
+import com.aether.objective.InteractiveTriggerChannel;
+import com.aether.objective.NearbyBlockScanner;
+import com.aether.objective.ObjectiveDispatchIndex;
+import com.aether.objective.ObjectiveRuntimeBinding;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveValidator;
 import com.aether.quests.api.QuestService.Category;
 import com.aether.quests.api.QuestService.Definition;
 import com.aether.quests.api.QuestService.Pack;
@@ -9,6 +14,8 @@ import com.aether.quests.api.QuestService.Pool;
 import com.aether.quests.api.QuestService.PoolEntry;
 import com.aether.quests.api.QuestService.Stage;
 import com.aether.quests.api.ValidationReport;
+import com.aether.trigger.builtin.SpatialRegionChannel;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -21,20 +28,33 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Pack validator and catalog compiler extracted from {@link QuestEngine}.
+ * Pack validator and catalog compiler extracted from {@link QuestEngine},
+ * backed by unified {@link ObjectiveValidator} and {@link ObjectiveDispatchIndex}.
  */
 final class QuestCatalogCompiler {
 
-    record ObjRef(Definition definition, int stageIndex, int objectiveIndex) {}
+    record ObjRef(Definition definition, int stageIndex, int objectiveIndex) {
+        String objectiveId() {
+            return objectiveId(definition.id(), stageIndex, objectiveIndex);
+        }
+
+        static String objectiveId(String questId, int stageIndex, int objectiveIndex) {
+            return "qst:" + questId + "/" + stageIndex + "/" + objectiveIndex;
+        }
+    }
 
     record Catalog(
             Map<String, Category> categoriesById,
             Map<String, Definition> defsById,
             Map<String, Pool> poolsById,
             List<Definition> autoStartDefs,
-            Map<String, ObjectiveDispatchIndex<ObjRef>> dispatchByTrigger
+            Map<String, ObjectiveDispatchIndex<ObjRef>> dispatchByTrigger,
+            List<ObjRef> statefulRefs,
+            List<ObjectiveRuntimeBinding.SpatialRegistration> spatialRegistrations,
+            Map<ObjectiveSpec, NearbyBlockScanner> scanners
     ) {
-        static final Catalog EMPTY = new Catalog(Map.of(), Map.of(), Map.of(), List.of(), Map.of());
+        static final Catalog EMPTY = new Catalog(
+                Map.of(), Map.of(), Map.of(), List.of(), Map.of(), List.of(), List.of(), Map.of());
     }
 
     private final ProgressModes modes;
@@ -73,7 +93,7 @@ final class QuestCatalogCompiler {
                 errors.add(ValidationDiagnostic.error("quests", path,
                         "Unknown quest category reference: " + def.category()));
             }
-            validateStages(path, def, errors);
+            validateStages(path, def, errors, null);
         }
         for (Pool pool : pack.pools()) {
             validatePool(pool, questIds, seenPools, poolQuestOwners, errors, warnings);
@@ -111,22 +131,34 @@ final class QuestCatalogCompiler {
         }
 
         var refsByTrigger = new HashMap<String, List<ObjRef>>();
+        var statefulRefs = new ArrayList<ObjRef>();
+        var spatialRegs = new ArrayList<ObjectiveRuntimeBinding.SpatialRegistration>();
+        var scanners = new HashMap<ObjectiveSpec, NearbyBlockScanner>();
         var autoStarts = new ArrayList<Definition>();
+
         for (Definition def : defs.values()) {
             String path = "quest:" + def.id();
             if (!def.category().isEmpty() && !categories.containsKey(def.category())) {
                 errors.add(ValidationDiagnostic.error("quests", path,
                         "Unknown quest category reference: " + def.category()));
             }
-            validateStages(path, def, errors);
+            validateStages(path, def, errors, scanners);
             if (def.autoStart()) autoStarts.add(def);
             for (int s = 0; s < def.stages().size(); s++) {
                 Stage stage = def.stages().get(s);
                 for (int o = 0; o < stage.objectives().size(); o++) {
-                    String trigger = stage.objectives().get(o).triggerId();
-                    if (!trigger.startsWith("interactive:")) {
-                        refsByTrigger.computeIfAbsent(trigger, _ -> new ArrayList<>())
-                                .add(new ObjRef(def, s, o));
+                    ObjectiveSpec obj = stage.objectives().get(o);
+                    String trigger = obj.triggerId();
+                    if (!InteractiveTriggerChannel.isInteractive(trigger)) {
+                        var ref = new ObjRef(def, s, o);
+                        refsByTrigger.computeIfAbsent(trigger, _ -> new ArrayList<>()).add(ref);
+                        if (obj.stateful()) {
+                            statefulRefs.add(ref);
+                        }
+                        if (SpatialRegionChannel.isSpatial(trigger)) {
+                            spatialRegs.add(new ObjectiveRuntimeBinding.SpatialRegistration(
+                                    ref.objectiveId(), trigger, obj.params()));
+                        }
                     }
                 }
             }
@@ -153,7 +185,10 @@ final class QuestCatalogCompiler {
                 Map.copyOf(defs),
                 Map.copyOf(pools),
                 List.copyOf(autoStarts),
-                Map.copyOf(dispatch)
+                Map.copyOf(dispatch),
+                List.copyOf(statefulRefs),
+                List.copyOf(spatialRegs),
+                Map.copyOf(scanners)
         );
     }
 
@@ -193,20 +228,18 @@ final class QuestCatalogCompiler {
         }
     }
 
-    private void validateStages(String path, Definition def, List<ValidationDiagnostic> errors) {
+    private void validateStages(
+            String path,
+            Definition def,
+            List<ValidationDiagnostic> errors,
+            @Nullable Map<ObjectiveSpec, NearbyBlockScanner> scannersOut
+    ) {
         for (int s = 0; s < def.stages().size(); s++) {
             Stage stage = def.stages().get(s);
             for (int o = 0; o < stage.objectives().size(); o++) {
                 ObjectiveSpec obj = stage.objectives().get(o);
-                String trigger = obj.triggerId();
                 String objPath = path + ".stages[" + s + "].objectives[" + o + "]";
-                if (trigger.startsWith("interactive:")) {
-                    errors.add(ValidationDiagnostic.error("quests", objPath,
-                            "Unsupported interactive trigger on quest: " + trigger));
-                } else if (!modes.bus.isRegistered(trigger)) {
-                    errors.add(ValidationDiagnostic.error("quests", objPath,
-                            "Unknown trigger channel: " + trigger));
-                }
+                ObjectiveValidator.validate("quests", objPath, obj, modes.bus::isRegistered, errors, scannersOut);
             }
         }
     }

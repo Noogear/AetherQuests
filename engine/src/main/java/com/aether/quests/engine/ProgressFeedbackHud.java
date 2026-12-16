@@ -1,5 +1,6 @@
 package com.aether.quests.engine;
 
+import com.aether.packet.hud.HudArbitrator;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.text.Component;
@@ -25,54 +26,6 @@ import java.util.function.Predicate;
 public final class ProgressFeedbackHud implements AutoCloseable {
     public static final String HUD_CHANNEL_ID = "aetherquests:progress";
     private static final long DEFAULT_ACTIONBAR_TTL_MILLIS = 3_000L;
-    private static final boolean HUD_ARBITRATOR_PRESENT = isClassPresent("com.aether.packet.hud.HudArbitrator");
-
-    private interface ActionBarSink {
-        void publish(Player player, Component text, boolean completed, long ttlMillis);
-        default void clear(UUID playerId) {}
-    }
-
-    private static final ActionBarSink DIRECT_SINK = (player, text, _, _) -> player.sendActionBar(text);
-
-    private static final class ArbitratorBridge {
-        static ActionBarSink create(Plugin host) {
-            var arbitrator = com.aether.packet.hud.HudArbitrator.sharedOrLocal(host);
-            return new ActionBarSink() {
-                @Override
-                public void publish(Player player, Component text, boolean completed, long ttlMillis) {
-                    var priority = completed
-                            ? com.aether.packet.hud.HudArbitrator.ChannelPriority.STATUS
-                            : com.aether.packet.hud.HudArbitrator.ChannelPriority.PROGRESS;
-                    arbitrator.publish(player, HUD_CHANNEL_ID, priority, text, ttlMillis);
-                }
-
-                @Override
-                public void clear(UUID playerId) {
-                    arbitrator.clear(playerId, HUD_CHANNEL_ID);
-                }
-            };
-        }
-    }
-
-    private static ActionBarSink resolveActionBarSink(@Nullable Plugin host) {
-        if (host == null || !HUD_ARBITRATOR_PRESENT) {
-            return DIRECT_SINK;
-        }
-        try {
-            return ArbitratorBridge.create(host);
-        } catch (LinkageError | RuntimeException unavailable) {
-            return DIRECT_SINK;
-        }
-    }
-
-    private static boolean isClassPresent(String className) {
-        try {
-            Class.forName(className, false, ProgressFeedbackHud.class.getClassLoader());
-            return true;
-        } catch (ClassNotFoundException | LinkageError missing) {
-            return false;
-        }
-    }
 
     public enum Mode {
         ACTIONBAR,
@@ -123,11 +76,18 @@ public final class ProgressFeedbackHud implements AutoCloseable {
                         + ProgressFormatting.number(entry.target()) + " (" + entry.percent() + "%)");
     }
 
+    private record DeliveredSnapshot(String entryId, double current, double target, boolean completed) {
+        static DeliveredSnapshot of(HudEntry entry) {
+            return new DeliveredSnapshot(entry.ref(), entry.current(), entry.target(), entry.completed());
+        }
+    }
+
     private static final class PlayerState {
         long lastSentMillis;
         @Nullable BossBar bossBar;
         @Nullable ScheduledTask hideTask;
         @Nullable HudEntry lastEntry;
+        @Nullable DeliveredSnapshot lastDelivered;
     }
 
     private final Predicate<UUID> mutedCheck;
@@ -135,7 +95,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
     private final java.util.function.BiConsumer<Player, Runnable> entityDispatch;
     private final @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler;
     private final Clock clock;
-    private final ActionBarSink actionBarSink;
+    private final @Nullable HudArbitrator arbitrator;
     private final ConcurrentHashMap<UUID, PlayerState> states = new ConcurrentHashMap<>();
 
     private volatile Mode mode;
@@ -152,7 +112,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
             @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler,
             Clock clock
     ) {
-        this(null, mode, throttleMillis, mutedCheck, pinnedResolver, entityDispatch, hideScheduler, clock);
+        this(mode, throttleMillis, mutedCheck, pinnedResolver, entityDispatch, hideScheduler, clock, null);
     }
 
     public ProgressFeedbackHud(
@@ -165,6 +125,20 @@ public final class ProgressFeedbackHud implements AutoCloseable {
             @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler,
             Clock clock
     ) {
+        this(mode, throttleMillis, mutedCheck, pinnedResolver, entityDispatch, hideScheduler, clock,
+                host == null ? null : HudArbitrator.sharedOrLocal(host));
+    }
+
+    public ProgressFeedbackHud(
+            Mode mode,
+            long throttleMillis,
+            Predicate<UUID> mutedCheck,
+            Function<UUID, @Nullable HudEntry> pinnedResolver,
+            java.util.function.BiConsumer<Player, Runnable> entityDispatch,
+            @Nullable java.util.function.BiFunction<Player, Runnable, @Nullable ScheduledTask> hideScheduler,
+            Clock clock,
+            @Nullable HudArbitrator arbitrator
+    ) {
         this.mode = Objects.requireNonNull(mode, "mode");
         this.throttleMillis = Math.max(0L, throttleMillis);
         this.mutedCheck = Objects.requireNonNull(mutedCheck, "mutedCheck");
@@ -172,22 +146,40 @@ public final class ProgressFeedbackHud implements AutoCloseable {
         this.entityDispatch = Objects.requireNonNull(entityDispatch, "entityDispatch");
         this.hideScheduler = hideScheduler;
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.actionBarSink = resolveActionBarSink(host);
+        this.arbitrator = arbitrator;
         this.renderer = HudRenderer.DEFAULT;
     }
 
     public Mode mode() { return mode; }
-    public void setMode(Mode mode) { this.mode = Objects.requireNonNull(mode, "mode"); }
+    public void setMode(Mode mode) {
+        Mode next = Objects.requireNonNull(mode, "mode");
+        if (this.mode != next) {
+            this.mode = next;
+            invalidateDeliveredSnapshots();
+        }
+    }
 
     public long throttleMillis() { return throttleMillis; }
     public void setThrottleMillis(long throttleMillis) { this.throttleMillis = Math.max(0L, throttleMillis); }
 
-    public void setRenderer(HudRenderer renderer) { this.renderer = Objects.requireNonNull(renderer, "renderer"); }
+    public void setRenderer(HudRenderer renderer) {
+        this.renderer = Objects.requireNonNull(renderer, "renderer");
+        invalidateDeliveredSnapshots();
+    }
+
+    private void invalidateDeliveredSnapshots() {
+        for (PlayerState state : states.values()) {
+            synchronized (state) {
+                state.lastDelivered = null;
+            }
+        }
+    }
 
     /**
-     * Pushes a progress HUD update for {@code player} if not muted and not throttled.
+     * Pushes a progress HUD update for {@code player} if not muted, not throttled, and changed.
      *
-     * @return {@code true} if an update was dispatched, {@code false} if suppressed (muted, mode=NONE, or throttled).
+     * @return {@code true} if an update was dispatched, {@code false} if suppressed
+     *         (muted, mode=NONE, throttled, or unchanged snapshot).
      */
     public boolean notifyProgress(@Nullable Player player, HudEntry recentEntry) {
         if (closed || player == null || !player.isOnline()) return false;
@@ -198,30 +190,48 @@ public final class ProgressFeedbackHud implements AutoCloseable {
             clearPlayer(player);
             return false;
         }
-        HudEntry pinned = pinnedResolver.apply(playerId);
-        HudEntry effective = pinned != null ? pinned : recentEntry;
-        if (effective == null) return false;
-
         PlayerState state = states.computeIfAbsent(playerId, _ -> new PlayerState());
         long now = clock.millis();
         long minInterval = this.throttleMillis;
         synchronized (state) {
-            state.lastEntry = effective;
             if (minInterval > 0L && state.lastSentMillis > 0L && (now - state.lastSentMillis) < minInterval) {
                 return false;
             }
+        }
+        HudEntry pinned = pinnedResolver.apply(playerId);
+        HudEntry effective = pinned != null ? pinned : recentEntry;
+        if (effective == null) return false;
+
+        DeliveredSnapshot snapshot = DeliveredSnapshot.of(effective);
+        synchronized (state) {
+            if (minInterval > 0L && state.lastSentMillis > 0L && (now - state.lastSentMillis) < minInterval) {
+                return false;
+            }
+            state.lastEntry = effective;
+            if (snapshot.equals(state.lastDelivered)) {
+                return false;
+            }
+            state.lastDelivered = snapshot;
             state.lastSentMillis = now;
         }
-        entityDispatch.accept(player, () -> deliver(player, state, currentMode, effective));
+        entityDispatch.accept(player, () -> deliver(player, state, currentMode, effective, snapshot));
         return true;
     }
 
-    private void deliver(Player player, PlayerState state, Mode currentMode, HudEntry entry) {
-        if (closed || !player.isOnline() || mutedCheck.test(player.getUniqueId())) return;
+    private void deliver(Player player, PlayerState state, Mode currentMode, HudEntry entry,
+                         DeliveredSnapshot snapshot) {
+        if (closed || !player.isOnline() || mutedCheck.test(player.getUniqueId())) {
+            synchronized (state) {
+                if (snapshot.equals(state.lastDelivered)) {
+                    state.lastDelivered = null;
+                }
+            }
+            return;
+        }
         Component text = renderer.render(player, entry);
         if (currentMode == Mode.ACTIONBAR || currentMode == Mode.BOTH) {
             long ttl = Math.max(DEFAULT_ACTIONBAR_TTL_MILLIS, this.throttleMillis + 2_000L);
-            actionBarSink.publish(player, text, entry.completed(), ttl);
+            publishActionBar(player, text, entry.completed(), ttl);
         }
         if (currentMode == Mode.BOSSBAR || currentMode == Mode.BOTH) {
             synchronized (state) {
@@ -244,11 +254,30 @@ public final class ProgressFeedbackHud implements AutoCloseable {
                                 if (player.isOnline()) player.hideBossBar(barRef);
                                 state.bossBar = null;
                                 state.hideTask = null;
+                                // Allow the same frame to be delivered again after the auto-hide.
+                                state.lastDelivered = null;
                             }
                         }
                     });
                 }
             }
+        }
+    }
+
+    private void publishActionBar(Player player, Component text, boolean completed, long ttlMillis) {
+        if (arbitrator != null) {
+            var priority = completed
+                    ? HudArbitrator.ChannelPriority.STATUS
+                    : HudArbitrator.ChannelPriority.PROGRESS;
+            arbitrator.publish(player, HUD_CHANNEL_ID, priority, text, ttlMillis);
+        } else {
+            player.sendActionBar(text);
+        }
+    }
+
+    private void clearActionBar(UUID playerId) {
+        if (arbitrator != null) {
+            arbitrator.clear(playerId, HUD_CHANNEL_ID);
         }
     }
 
@@ -260,7 +289,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
     public void clearPlayer(Player player) {
         if (player == null) return;
         UUID playerId = player.getUniqueId();
-        actionBarSink.clear(playerId);
+        clearActionBar(playerId);
         PlayerState state = states.remove(playerId);
         if (state == null) return;
         synchronized (state) {
@@ -276,7 +305,7 @@ public final class ProgressFeedbackHud implements AutoCloseable {
     }
 
     public void forget(UUID playerId) {
-        actionBarSink.clear(playerId);
+        clearActionBar(playerId);
         PlayerState state = states.remove(playerId);
         if (state == null) return;
         synchronized (state) {

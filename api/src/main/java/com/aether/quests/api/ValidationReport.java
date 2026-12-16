@@ -1,6 +1,6 @@
 package com.aether.quests.api;
 
-import com.aether.advancement.config.ValidationDiagnostic;
+import com.aether.objective.ValidationDiagnostic;
 
 import java.util.ArrayList;
 import java.util.Collection;

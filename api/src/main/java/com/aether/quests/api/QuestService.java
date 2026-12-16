@@ -1,9 +1,12 @@
 package com.aether.quests.api;
 
+import com.aether.objective.ObjectiveGroup;
+
 import com.aether.action.ConditionExpr;
 import com.aether.action.ReactionPlan;
 import com.aether.advancement.model.AdvancementNodeDef;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.SubmitOutcome;
 import com.aether.runtime.hub.AetherServiceHub;
 import com.aether.runtime.hub.AetherServices;
 import com.aether.text.placeholder.registry.CompiledExpansion;
@@ -66,20 +69,33 @@ public interface QuestService {
     record Stage(
             String id,
             List<ObjectiveSpec> objectives,
-            AdvancementNodeDef.ObjectiveGroup mode,
+            com.aether.objective.ObjectiveGroup mode,
             int minObjectives,
+            boolean atomicSubmit,
             ReactionPlan onComplete,
             @Nullable String title,
             @Nullable String description
     ) {
+        public Stage(
+                String id,
+                List<ObjectiveSpec> objectives,
+                com.aether.objective.ObjectiveGroup mode,
+                int minObjectives,
+                ReactionPlan onComplete,
+                @Nullable String title,
+                @Nullable String description
+        ) {
+            this(id, objectives, mode, minObjectives, false, onComplete, title, description);
+        }
+
         public Stage {
             id = id == null ? "" : id.trim();
             objectives = objectives == null ? List.of() : List.copyOf(objectives);
-            mode = mode == null ? AdvancementNodeDef.ObjectiveGroup.ALL : mode;
+            mode = mode == null ? com.aether.objective.ObjectiveGroup.ALL : mode;
             if (objectives.isEmpty() || objectives.size() > 64) {
                 throw new IllegalArgumentException("Invalid quest stage objective count");
             }
-            if (mode == AdvancementNodeDef.ObjectiveGroup.MIN && (minObjectives < 1 || minObjectives > objectives.size())) {
+            if (mode == com.aether.objective.ObjectiveGroup.MIN && (minObjectives < 1 || minObjectives > objectives.size())) {
                 throw new IllegalArgumentException("Invalid minObjectives for MIN stage: " + minObjectives);
             }
             onComplete = onComplete == null ? ReactionPlan.EMPTY : onComplete;
@@ -250,6 +266,10 @@ public interface QuestService {
     boolean start(Player player, String questId);
 
     boolean cancel(Player player, String questId);
+
+    SubmitOutcome submit(Player player, String questId);
+
+    SubmitOutcome submit(Player player, String questId, @Nullable Integer objectiveIndex);
 
     boolean complete(UUID playerId, String questId);
 

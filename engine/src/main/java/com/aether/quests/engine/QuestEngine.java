@@ -1,8 +1,21 @@
 package com.aether.quests.engine;
 
+import com.aether.action.ActionKeys;
 import com.aether.action.ActionResult;
+import com.aether.action.ActionType;
+import com.aether.action.ConditionType;
 import com.aether.action.EvalContext;
 import com.aether.action.ReactionCancellation;
+import com.aether.action.meta.ParamSpec;
+import com.aether.objective.InteractiveSettlement;
+import com.aether.objective.InteractiveTriggerChannel;
+import com.aether.objective.ObjectiveDispatchIndex;
+import com.aether.objective.ObjectiveEvaluator;
+import com.aether.objective.ObjectiveRuntimeBinding;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveValidator;
+import com.aether.objective.PapiObjective;
+import com.aether.objective.SubmitOutcome;
 import com.aether.quests.api.QuestService;
 import com.aether.quests.api.ValidationReport;
 import com.aether.quests.api.event.QuestCancelEvent;
@@ -19,13 +32,11 @@ import com.aether.runtime.PaperRuntime;
 import com.aether.text.placeholder.registry.CompiledExpansion;
 import com.aether.text.placeholder.registry.PlaceholderModuleBuilder;
 import com.aether.trigger.bus.PlayerInterestIndex;
-import com.aether.trigger.bus.TriggerBus;
 import com.aether.trigger.bus.TriggerSignal;
 import com.aether.trigger.scope.ScopeRegistry;
 import com.aether.trigger.scope.ScopeType;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
-import org.bukkit.event.EventPriority;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
 
@@ -83,12 +94,12 @@ public final class QuestEngine implements QuestService, AutoCloseable {
     private final RotationScheduler rotations;
     private final QuestCatalogCompiler compiler;
     private final QuestStatusEvaluator evaluator;
+    private final ObjectiveRuntimeBinding runtimeBinding;
     private final int defaultLimit;
     private final Object acceptLock = new Object();
 
     private final Map<Source, Pack> packs = new LinkedHashMap<>();
     private final Map<Source, AutoCloseable> packHandles = new HashMap<>();
-    private final Map<String, TriggerBus.Subscription> subscriptions = new HashMap<>();
     private final List<AutoCloseable> engineHandles = new ArrayList<>();
     private final ConcurrentHashMap<String, Boolean> enabledOverrides = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ActiveKey, Long> timedQuests = new ConcurrentHashMap<>();
@@ -115,30 +126,42 @@ public final class QuestEngine implements QuestService, AutoCloseable {
                 modes, storage, rotations, defaultLimit,
                 this::isCategoryEnabled, this::isPoolEnabled, this::isEnabledIn, this::isQuestIdEnabled
         );
+        this.runtimeBinding = new ObjectiveRuntimeBinding(
+                modes.host, modes.bus, modes.spatial, interestIndex, this::onSignal, this::evaluatePapi);
         registerActionWords();
         engineHandles.add(modes.scopes.listen(modes.host, this::onScopeEvent));
     }
 
     private void registerActionWords() {
         var registry = modes.actions.registry();
-        engineHandles.add(registry.registerCondition("quest_active", (ctx, raw) ->
-                ctx.player() != null && isActive(ctx.player().getUniqueId(), raw.trim())));
-        engineHandles.add(registry.registerCondition("quest_done", (ctx, raw) ->
-                ctx.player() != null && isCompleted(ctx.player().getUniqueId(), raw.trim())));
-        engineHandles.add(registry.registerPrefixCompiler("start_quest", raw -> ctx -> {
+        engineHandles.add(registry.register(ConditionType.of(ActionKeys.of(modes.host, "quest_active"), "progress",
+                (ctx, raw) -> ctx.player() != null && isActive(ctx.player().getUniqueId(), raw.trim()),
+                ParamSpec.ref("quest", true, "quest"))));
+        engineHandles.add(registry.register(ConditionType.of(ActionKeys.of(modes.host, "quest_done"), "progress",
+                (ctx, raw) -> ctx.player() != null && isCompleted(ctx.player().getUniqueId(), raw.trim()),
+                ParamSpec.ref("quest", true, "quest"))));
+        engineHandles.add(registry.register(ActionType.progress(ActionKeys.of(modes.host, "start_quest"), raw -> ctx -> {
             if (ctx.player() == null) return ActionResult.fail("PLAYER_REQUIRED", null);
             String id = ctx.expand(raw).trim();
             return start(ctx.player(), id)
                     ? ActionResult.CONTINUE
                     : ActionResult.fail("QUEST_CANNOT_START", null);
-        }));
-        engineHandles.add(registry.registerPrefixCompiler("cancel_quest", raw -> ctx -> {
+        }, ParamSpec.ref("quest", true, "quest"))));
+        engineHandles.add(registry.register(ActionType.progress(ActionKeys.of(modes.host, "cancel_quest"), raw -> ctx -> {
             if (ctx.player() == null) return ActionResult.fail("PLAYER_REQUIRED", null);
             String id = ctx.expand(raw).trim();
             return cancel(ctx.player(), id)
                     ? ActionResult.CONTINUE
                     : ActionResult.fail("QUEST_CANNOT_CANCEL", null);
-        }));
+        }, ParamSpec.ref("quest", true, "quest"))));
+        engineHandles.add(registry.register(ActionType.progress(ActionKeys.of(modes.host, "submit_quest"), raw -> ctx -> {
+            if (ctx.player() == null) return ActionResult.fail("PLAYER_REQUIRED", null);
+            String id = ctx.expand(raw).trim();
+            SubmitOutcome outcome = submit(ctx.player(), id);
+            return outcome.success()
+                    ? ActionResult.CONTINUE
+                    : ActionResult.fail(outcome.reason(), null);
+        }, ParamSpec.ref("quest", true, "quest"))));
     }
 
     @Override
@@ -192,34 +215,27 @@ public final class QuestEngine implements QuestService, AutoCloseable {
 
     private void installCatalog(Catalog next) {
         rotations.configure(next.poolsById().values());
-        var added = new HashMap<String, TriggerBus.Subscription>();
-        try {
-            for (String trigger : next.dispatchByTrigger().keySet()) {
-                if (!subscriptions.containsKey(trigger)) {
-                    added.put(trigger, modes.bus.subscribe(modes.host, trigger, EventPriority.MONITOR, true,
-                            null, interestIndex, this::onSignal));
-                }
-            }
-        } catch (RuntimeException error) {
-            added.values().forEach(TriggerBus.Subscription::close);
-            throw error;
-        }
+        runtimeBinding.reconfigure(next.dispatchByTrigger().keySet(), next.spatialRegistrations(), hasActivePapi(next));
         this.catalog = next;
-        subscriptions.putAll(added);
-        subscriptions.entrySet().removeIf(entry -> {
-            if (next.dispatchByTrigger().containsKey(entry.getKey())) return false;
-            entry.getValue().close();
-            return true;
-        });
         playerInterest.clear();
         if (Bukkit.getServer() != null) {
             for (Player online : Bukkit.getOnlinePlayers()) {
                 modes.runForPlayer(online, () -> {
                     tryAutoStart(online);
+                    scanStateful(online);
                     rebuildPlayerState(online);
                 });
             }
         }
+    }
+
+    private boolean hasActivePapi(Catalog snap) {
+        ObjectiveDispatchIndex<ObjRef> idx = snap.dispatchByTrigger().get(PapiObjective.ID);
+        if (idx == null || idx.isEmpty()) return false;
+        for (ObjRef ref : idx.all()) {
+            if (isEnabledIn(snap, ref.definition())) return true;
+        }
+        return false;
     }
 
     // ---------- Read Queries ----------
@@ -254,6 +270,7 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         Objects.requireNonNull(id, "id");
         if (enabled == null) enabledOverrides.remove(id);
         else enabledOverrides.put(id, enabled);
+        runtimeBinding.syncPapi(hasActivePapi(catalog));
         playerInterest.clear();
         if (Bukkit.getServer() != null) {
             for (Player online : Bukkit.getOnlinePlayers()) {
@@ -425,7 +442,185 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         PaperRuntime.callEvent(new QuestStartEvent(
                 player, def, owner.type(), owner.scopeKey(), PaperRuntime.isCurrentThreadAsync()));
         refreshMembers(owner, player.getUniqueId());
+        scanStatefulForQuest(player, def);
         return true;
+    }
+
+    @Override
+    public SubmitOutcome submit(Player player, String questId) {
+        return submit(player, questId, null);
+    }
+
+    @Override
+    public SubmitOutcome submit(Player player, String questId, @Nullable Integer objectiveIndex) {
+        Objects.requireNonNull(player, "player");
+        Catalog snap = this.catalog;
+        Definition def = snap.defsById().get(questId);
+        if (modes.closed || def == null) {
+            return SubmitOutcome.fail(SubmitOutcome.REASON_INVALID);
+        }
+        if (!isEnabledIn(snap, def)) {
+            return SubmitOutcome.fail(SubmitOutcome.REASON_DISABLED);
+        }
+        Owner owner = modes.owner(player, def.scope());
+        if (owner == null) {
+            return SubmitOutcome.fail(SubmitOutcome.REASON_LOCKED);
+        }
+        if (owner.type() == ScopeType.ISLAND || owner.type() == ScopeType.TEAM) {
+            var policy = modes.teamPolicy(owner.type());
+            if (policy != null && !policy.canContribute(player.getUniqueId(), owner.scopeKey())) {
+                runHook(player, def, owner, def.onDeny(), null);
+                return SubmitOutcome.fail(SubmitOutcome.REASON_CONTRIBUTE_DENIED);
+            }
+        }
+
+        if (storage.getActiveQuest(owner, def.id()) == null && def.autoStart()) {
+            start(player, def.id());
+        }
+
+        long now = modes.clock.millis();
+        boolean expiredNow = false;
+        boolean denied = false;
+        boolean stageCompleted = false;
+        boolean questCompleted = false;
+        int completedStageIdx = -1;
+        int newCompletionCount = 0;
+        double hudCurrent = 0.0;
+        double hudTarget = 0.0;
+
+        synchronized (modes.lock(owner)) {
+            ActiveQuestState active = storage.getActiveQuest(owner, def.id());
+            if (active == null) {
+                return SubmitOutcome.fail(SubmitOutcome.REASON_NOT_ACTIVE);
+            }
+
+            Pool pool = rotations.poolForQuest(def.id());
+            if (pool != null) {
+                var sel = rotations.selectionForQuest(owner, def.id(), now, this::isQuestIdEnabled, isPoolEnabled(pool));
+                if (sel == null || !sel.poolInstanceId().equals(active.poolInstanceId()) || !sel.quests().contains(def.id())) {
+                    expireActiveLocked(owner, def, active);
+                    expiredNow = true;
+                }
+            }
+            if (!expiredNow && active.expiresAt() > 0L && active.expiresAt() <= now) {
+                expireActiveLocked(owner, def, active);
+                expiredNow = true;
+            }
+
+            if (!expiredNow) {
+                int stageIdx = active.stageIndex();
+                if (stageIdx < 0 || stageIdx >= def.stages().size()) {
+                    return SubmitOutcome.fail(SubmitOutcome.REASON_INVALID);
+                }
+                Stage stage = def.stages().get(stageIdx);
+                if (objectiveIndex != null && (objectiveIndex < 0 || objectiveIndex >= stage.objectives().size())) {
+                    return SubmitOutcome.fail(SubmitOutcome.REASON_INVALID);
+                }
+
+                boolean hasInteractive;
+                if (objectiveIndex != null) {
+                    ObjectiveSpec spec = stage.objectives().get(objectiveIndex);
+                    double cur = objectiveIndex < active.criteria().size() ? active.criteria().get(objectiveIndex) : 0.0;
+                    hasInteractive = InteractiveTriggerChannel.isInteractive(spec.triggerId()) && cur < spec.target();
+                } else {
+                    hasInteractive = ObjectiveValidator.hasUnfinishedInteractive(stage.objectives(), active.criteria());
+                }
+                if (!hasInteractive) {
+                    return SubmitOutcome.fail(SubmitOutcome.REASON_NO_INTERACTIVE);
+                }
+
+                var req = new InteractiveSettlement.Request(
+                        modes.host, player, modes.actions, stage.objectives(), active.criteria(),
+                        idx -> ObjRef.objectiveId(def.id(), stageIdx, idx), snap.scanners(),
+                        "aether-quests",
+                        "qst-pay/" + owner.type() + "/" + owner.serializedId() + "/" + def.id() + "/" + stageIdx + "/" + active.version(),
+                        "quest:" + def.id()
+                );
+
+                List<Double> nextCriteria;
+                if (objectiveIndex == null && stage.atomicSubmit()) {
+                    var res = InteractiveSettlement.settleAtomicBatch(req, 1, true, null);
+                    if (!res.succeeded()) {
+                        denied = true;
+                        nextCriteria = null;
+                    } else {
+                        nextCriteria = res.afterCriteria();
+                    }
+                } else {
+                    var res = InteractiveSettlement.settleIncremental(req, objectiveIndex);
+                    if (!res.progressed()) {
+                        denied = true;
+                        nextCriteria = null;
+                    } else {
+                        nextCriteria = res.afterCriteria();
+                    }
+                }
+
+                if (!denied && nextCriteria != null) {
+                    hudTarget = stage.totalTarget();
+                    if (QuestStatusEvaluator.stageSatisfied(stage, nextCriteria)) {
+                        stageCompleted = true;
+                        completedStageIdx = stageIdx;
+                        int nextStage = stageIdx + 1;
+                        if (nextStage >= def.stages().size()) {
+                            questCompleted = true;
+                            QuestHistoryState prev = storage.getQuestHistory(owner, def.id());
+                            newCompletionCount = prev.completionCount() + 1;
+                            storage.removeActiveQuest(owner, def.id());
+                            timedQuests.remove(new ActiveKey(owner, def.id()));
+                            storage.putQuestHistory(owner, def.id(), new QuestHistoryState(
+                                    newCompletionCount, now, now + def.cooldownMillis(), Status.COMPLETED));
+                        } else {
+                            storage.putActiveQuest(owner, def.id(), new ActiveQuestState(
+                                    active.poolInstanceId(), nextStage, List.of(),
+                                    active.startedAt(), active.expiresAt(), active.version() + 1));
+                        }
+                        hudCurrent = hudTarget;
+                    } else {
+                        storage.putActiveQuest(owner, def.id(), active.withCriteria(nextCriteria));
+                        hudCurrent = QuestStatusEvaluator.sumCriteria(stage.objectives(), nextCriteria);
+                    }
+                }
+            }
+        }
+
+        if (expiredNow) {
+            runHook(player, def, owner, def.expiryActions(), null);
+            PaperRuntime.callEvent(new QuestExpireEvent(
+                    player.getUniqueId(), def, owner.type(), owner.scopeKey(), PaperRuntime.isCurrentThreadAsync()));
+            refreshMembers(owner, player.getUniqueId());
+            return SubmitOutcome.fail(SubmitOutcome.REASON_EXPIRED);
+        }
+        if (denied) {
+            runHook(player, def, owner, def.onDeny(), null);
+            return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
+        }
+
+        int overflow = 0;
+        if (stageCompleted) {
+            Stage stage = def.stages().get(completedStageIdx);
+            overflow += deliverStageRewards(player, def, completedStageIdx, stage, owner, now);
+            PaperRuntime.callEvent(new QuestStageCompleteEvent(
+                    player, def, completedStageIdx, owner.type(), owner.scopeKey(), PaperRuntime.isCurrentThreadAsync()));
+        }
+        if (questCompleted) {
+            overflow += deliverQuestRewards(player, def, owner, newCompletionCount, now);
+            modes.awardPoints(owner, player, def.points());
+            PaperRuntime.callEvent(new QuestCompleteEvent(
+                    player, def, owner.type(), owner.scopeKey(), newCompletionCount, def.points(),
+                    PaperRuntime.isCurrentThreadAsync()));
+            notifyHud(player, def, hudTarget, hudTarget, true);
+            refreshMembers(owner, player.getUniqueId());
+            tryAutoStart(player);
+            return SubmitOutcome.ok(1, overflow);
+        }
+        notifyHud(player, def, hudCurrent, hudTarget, false);
+        refreshMembers(owner, player.getUniqueId());
+        if (stageCompleted) {
+            scanStatefulForQuest(player, def);
+            return SubmitOutcome.ok(1, overflow);
+        }
+        return SubmitOutcome.partialProgress();
     }
 
     @Override
@@ -633,7 +828,61 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         return future;
     }
 
-    // ---------- Signal Dispatch ----------
+    // ---------- Signal, Spatial, PAPI & Stateful Dispatch ----------
+
+    public void scanStateful(Player player) {
+        if (modes.closed || player == null) return;
+        Catalog snap = this.catalog;
+        Set<Definition> visited = snap.statefulRefs().size() > 1 ? new LinkedHashSet<>(snap.statefulRefs().size()) : null;
+        for (ObjRef ref : snap.statefulRefs()) {
+            Definition def = ref.definition();
+            if (visited != null && !visited.add(def)) continue;
+            if (!isEnabledIn(snap, def)) continue;
+            scanStatefulForQuest(player, def);
+        }
+    }
+
+    private void scanStatefulForQuest(Player player, Definition def) {
+        if (modes.closed || player == null) return;
+        Catalog snap = this.catalog;
+        if (!isEnabledIn(snap, def)) return;
+        Owner owner = modes.owner(player, def.scope());
+        if (owner == null) return;
+        var registry = modes.objectiveRegistry();
+        int maxHops = def.stages().size();
+        for (int hop = 0; hop < maxHops; hop++) {
+            ActiveQuestState active = storage.getActiveQuest(owner, def.id());
+            if (active == null || active.stageIndex() < 0 || active.stageIndex() >= def.stages().size()) return;
+            int beforeStage = active.stageIndex();
+            Stage stage = def.stages().get(beforeStage);
+            boolean anySampled = false;
+            for (ObjectiveSpec obj : stage.objectives()) {
+                TriggerSignal sampleSignal = ObjectiveEvaluator.sampleStateful(obj, player, registry);
+                if (sampleSignal != null) {
+                    applySignal(snap, def, player, sampleSignal);
+                    anySampled = true;
+                }
+            }
+            if (!anySampled) return;
+            ActiveQuestState after = storage.getActiveQuest(owner, def.id());
+            if (after == null || after.stageIndex() == beforeStage) return;
+        }
+    }
+
+    private void evaluatePapi(Player player) {
+        if (modes.closed || player == null) return;
+        Catalog snap = this.catalog;
+        ObjectiveDispatchIndex<ObjRef> idx = snap.dispatchByTrigger().get(PapiObjective.ID);
+        if (idx == null || idx.isEmpty()) return;
+        var signal = TriggerSignal.of(PapiObjective.ID, player, Map.of(), 0.0);
+        Set<Definition> visited = idx.all().length > 1 ? new LinkedHashSet<>(idx.all().length) : null;
+        for (ObjRef ref : idx.all()) {
+            Definition def = ref.definition();
+            if (visited != null && !visited.add(def)) continue;
+            if (!isEnabledIn(snap, def)) continue;
+            applySignal(snap, def, player, signal);
+        }
+    }
 
     private void onSignal(TriggerSignal signal) {
         Player actor = signal.actor();
@@ -642,12 +891,15 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         ObjectiveDispatchIndex<ObjRef> index = snap.dispatchByTrigger().get(signal.triggerId());
         if (index == null || index.isEmpty()) return;
 
+        String targetObj = signal.variable(TriggerSignal.OBJECTIVE);
         ObjRef[] candidates = index.candidates(signal);
         if (candidates.length == 0) return;
 
         Set<Definition> visited = candidates.length > 1 ? new LinkedHashSet<>(candidates.length) : null;
         for (int i = 0; i < candidates.length; i++) {
-            Definition def = candidates[i].definition();
+            ObjRef ref = candidates[i];
+            if (targetObj != null && !targetObj.equals(ref.objectiveId())) continue;
+            Definition def = ref.definition();
             if (visited != null && !visited.add(def)) continue;
             if (!isEnabledIn(snap, def)) continue;
             applySignal(snap, def, actor, signal);
@@ -694,8 +946,11 @@ public final class QuestEngine implements QuestService, AutoCloseable {
             }
 
             if (!expiredNow && active.stageIndex() >= 0 && active.stageIndex() < def.stages().size()) {
-                Stage stage = def.stages().get(active.stageIndex());
-                List<Double> nextCriteria = ProgressModes.advance(stage.objectives(), active.criteria(), signal, signal, actor);
+                int stageIdx = active.stageIndex();
+                Stage stage = def.stages().get(stageIdx);
+                List<Double> nextCriteria = ObjectiveEvaluator.advanceAll(
+                        stage.objectives(), active.criteria(), signal, signal, actor,
+                        idx -> ObjRef.objectiveId(def.id(), stageIdx, idx));
                 if (nextCriteria == null) return;
                 progressed = true;
                 hudTarget = stage.totalTarget();
@@ -753,6 +1008,9 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         } else {
             notifyHud(actor, def, hudCurrent, hudTarget, false);
             refreshMembers(owner, actor.getUniqueId());
+            if (stageCompleted) {
+                scanStatefulForQuest(actor, def);
+            }
         }
     }
 
@@ -986,8 +1244,8 @@ public final class QuestEngine implements QuestService, AutoCloseable {
 
     // ---------- Rewards & Hooks ----------
 
-    private void deliverStageRewards(Player player, Definition def, int stageIndex, Stage stage, Owner owner, long now) {
-        if (stage.onComplete().isEmpty()) return;
+    private int deliverStageRewards(Player player, Definition def, int stageIndex, Stage stage, Owner owner, long now) {
+        if (stage.onComplete().isEmpty()) return 0;
         try {
             String seed = "qst-stage/" + owner.type() + "/" + owner.serializedId()
                     + "/" + def.id() + "/" + stageIndex + "/" + now;
@@ -1000,22 +1258,24 @@ public final class QuestEngine implements QuestService, AutoCloseable {
             String title = stage.title() != null && !stage.title().isBlank()
                     ? stage.title()
                     : (def.title() != null ? def.title() : def.id());
-            modes.deliverPrepared(player, owner, "quest_stage", def.id() + ":" + stageIndex, title, prepared, token);
+            return modes.deliverPrepared(player, owner, "quest_stage", def.id() + ":" + stageIndex, title, prepared, token);
         } catch (RuntimeException invalid) {
             modes.host.getSLF4JLogger().warn("Invalid stage reward for {} stage {}", def.id(), stageIndex, invalid);
+            return 0;
         }
     }
 
-    private void deliverQuestRewards(Player player, Definition def, Owner owner, int completionCount, long now) {
-        if (def.rewards().isEmpty()) return;
+    private int deliverQuestRewards(Player player, Definition def, Owner owner, int completionCount, long now) {
+        if (def.rewards().isEmpty()) return 0;
         try {
             String seed = "qst/" + owner.type() + "/" + owner.serializedId()
                     + "/" + def.id() + "/" + completionCount + "/" + now;
             var prepared = modes.prepareRewards(player, seed, owner, def.rewards());
             String title = def.title() != null && !def.title().isBlank() ? def.title() : def.id();
-            modes.deliverPrepared(player, owner, "quest", def.id(), title, prepared, null);
+            return modes.deliverPrepared(player, owner, "quest", def.id(), title, prepared, null);
         } catch (RuntimeException invalid) {
             modes.host.getSLF4JLogger().warn("Invalid reward for quest {}", def.id(), invalid);
+            return 0;
         }
     }
 
@@ -1063,6 +1323,7 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         }
         sweepExpired(modes.clock.millis());
         tryAutoStart(player);
+        scanStateful(player);
         rebuildPlayerState(player);
     }
 
@@ -1106,7 +1367,6 @@ public final class QuestEngine implements QuestService, AutoCloseable {
         BitSet bits = new BitSet();
         long now = modes.clock.millis();
         for (var entry : snap.dispatchByTrigger().entrySet()) {
-            int slot = modes.bus.slotOf(entry.getKey());
             for (ObjRef ref : entry.getValue().all()) {
                 Definition def = ref.definition();
                 if (!isEnabledIn(snap, def)) continue;
@@ -1115,11 +1375,11 @@ public final class QuestEngine implements QuestService, AutoCloseable {
                 ActiveQuestState active = storage.getActiveQuest(owner, def.id());
                 if (active != null && active.stageIndex() == ref.stageIndex()
                         && (active.expiresAt() == 0L || active.expiresAt() > now)) {
-                    bits.set(slot);
+                    ObjectiveRuntimeBinding.markInterest(bits, modes.bus, entry.getKey());
                     break;
                 }
                 if (active == null && def.autoStart() && ref.stageIndex() == 0) {
-                    bits.set(slot);
+                    ObjectiveRuntimeBinding.markInterest(bits, modes.bus, entry.getKey());
                     break;
                 }
             }
@@ -1193,8 +1453,7 @@ public final class QuestEngine implements QuestService, AutoCloseable {
 
     @Override
     public synchronized void close() {
-        subscriptions.values().forEach(TriggerBus.Subscription::close);
-        subscriptions.clear();
+        runtimeBinding.close();
         for (AutoCloseable handle : engineHandles) {
             try {
                 handle.close();

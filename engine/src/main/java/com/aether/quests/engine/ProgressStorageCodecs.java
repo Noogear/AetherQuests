@@ -1,6 +1,6 @@
 package com.aether.quests.engine;
 
-import com.aether.advancement.delivery.RewardDisplay;
+import com.aether.action.delivery.RewardDisplay;
 import com.aether.quests.api.QuestService;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;

@@ -1,6 +1,7 @@
 package com.aether.quests.plugin.ui;
 
 import com.aether.advancement.config.AdvancementSchemaExporter;
+import com.aether.objective.ObjectiveSchema;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -15,7 +16,7 @@ public final class ProgressSchemaExporter {
         Path directory = advFile.getParent();
         Files.createDirectories(directory);
 
-        write(directory.resolve("challenges.schema.json"), """
+        write(directory.resolve("challenges.schema.json"), ("""
                 {
                   "$schema": "https://json-schema.org/draft/2020-12/schema",
                   "title": "AetherQuests challenge or challenge tier",
@@ -51,48 +52,7 @@ public final class ProgressSchemaExporter {
                         }
                       ]
                     },
-                    "objective": {
-                      "type": "object",
-                      "required": ["trigger"],
-                      "properties": {
-                        "trigger": { "$ref": "#/$defs/id" },
-                        "target": { "type": "number", "exclusiveMinimum": 0 },
-                        "amount": { "type": "number", "exclusiveMinimum": 0 },
-                        "currency": { "type": "string" },
-                        "item": {},
-                        "consume": { "type": "boolean" },
-                        "unit": { "enum": ["POINTS", "LEVELS", "points", "levels"] },
-                        "placeholder": { "type": "string" },
-                        "operator": { "enum": [">=", ">", "<=", "<", "==", "!=", "contains"] },
-                        "radius": { "type": "number", "exclusiveMinimum": 0 },
-                        "own-island-only": { "type": "boolean" },
-                        "remove-blocks": { "type": "boolean" },
-                        "remove-entities": { "type": "boolean" },
-                        "blocks": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "material-tags": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "fluid-tags": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "entities": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "entity-tags": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "biomes": { "$ref": "#/$defs/stringOrList" },
-                        "items": {},
-                        "id": { "$ref": "#/$defs/stringOrList" },
-                        "mode": { "enum": ["INCREMENTAL", "STATEFUL_BOOL", "STATEFUL_VALUE"] },
-                        "value-var": { "type": "string" },
-                        "condition": { "$ref": "#/$defs/condition" },
-                        "anti-abuse": {
-                          "type": "object",
-                          "properties": {
-                            "ignore-game-modes": { "$ref": "#/$defs/stringOrList" },
-                            "world-whitelist": { "$ref": "#/$defs/stringOrList" },
-                            "world-blacklist": { "type": "array", "items": { "type": "string" } },
-                            "ignore-placed-blocks": { "type": "boolean" },
-                            "ignore-spawner": { "type": "boolean" },
-                            "ignore-silk-touch": { "type": "boolean" },
-                            "pvp-victim-cooldown": { "type": "string" }
-                          }
-                        }
-                      }
-                    },
+                    "objective": __OBJECTIVE_SCHEMA__,
                     "tier": {
                       "type": "object",
                       "required": ["id"],
@@ -148,9 +108,9 @@ public final class ProgressSchemaExporter {
                     }
                   }
                 }
-                """);
+                """).replace("__OBJECTIVE_SCHEMA__", ObjectiveSchema.OBJECTIVE_SCHEMA_JSON));
 
-        write(directory.resolve("quests.schema.json"), """
+        write(directory.resolve("quests.schema.json"), ("""
                 {
                   "$schema": "https://json-schema.org/draft/2020-12/schema",
                   "title": "AetherQuests quest, category, or rotation pool",
@@ -187,35 +147,7 @@ public final class ProgressSchemaExporter {
                         }
                       ]
                     },
-                    "objective": {
-                      "type": "object",
-                      "required": ["trigger"],
-                      "properties": {
-                        "trigger": { "$ref": "#/$defs/id" },
-                        "target": { "type": "number", "exclusiveMinimum": 0 },
-                        "blocks": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "entities": { "$ref": "#/$defs/stringListOrCountMap" },
-                        "items": {},
-                        "id": { "$ref": "#/$defs/stringOrList" },
-                        "placeholder": { "type": "string" },
-                        "operator": { "enum": [">=", ">", "<=", "<", "==", "!=", "contains"] },
-                        "mode": { "enum": ["INCREMENTAL", "STATEFUL_BOOL", "STATEFUL_VALUE"] },
-                        "value-var": { "type": "string" },
-                        "condition": { "$ref": "#/$defs/condition" },
-                        "anti-abuse": {
-                          "type": "object",
-                          "properties": {
-                            "ignore-game-modes": { "$ref": "#/$defs/stringOrList" },
-                            "world-whitelist": { "$ref": "#/$defs/stringOrList" },
-                            "world-blacklist": { "type": "array", "items": { "type": "string" } },
-                            "ignore-placed-blocks": { "type": "boolean" },
-                            "ignore-spawner": { "type": "boolean" },
-                            "ignore-silk-touch": { "type": "boolean" },
-                            "pvp-victim-cooldown": { "type": "string" }
-                          }
-                        }
-                      }
-                    },
+                    "objective": __OBJECTIVE_SCHEMA__,
                     "timeWindow": {
                       "type": "object",
                       "properties": {
@@ -235,6 +167,7 @@ public final class ProgressSchemaExporter {
                         "description": { "type": "string" },
                         "objective-mode": { "enum": ["ALL", "ANY", "MIN"] },
                         "min-objectives": { "type": "integer", "minimum": 1 },
+                        "atomic-submit": { "type": "boolean" },
                         "objective": { "$ref": "#/$defs/objective" },
                         "objectives": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "$ref": "#/$defs/objective" } },
                         "on-complete": {}
@@ -266,6 +199,7 @@ public final class ProgressSchemaExporter {
                         "category": { "type": "string" },
                         "scope": { "$ref": "#/$defs/scope" },
                         "stages": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/stage" } },
+                        "atomic-submit": { "type": "boolean" },
                         "auto-start": { "type": "boolean" },
                         "cancellable": { "type": "boolean" },
                         "counts-towards-limit": { "type": "boolean" },
@@ -328,7 +262,7 @@ public final class ProgressSchemaExporter {
                     }
                   }
                 }
-                """);
+                """).replace("__OBJECTIVE_SCHEMA__", ObjectiveSchema.OBJECTIVE_SCHEMA_JSON));
         return directory;
     }
 

@@ -41,6 +41,10 @@ hud:
 leaderboard:
   timezone: system
   default-points-if-zero: 0
+anti-abuse:
+  ignore-game-modes:
+    - CREATIVE
+    - SPECTATOR
 condition-groups:
   survival_player:
     - 'gamemode: SURVIVAL'

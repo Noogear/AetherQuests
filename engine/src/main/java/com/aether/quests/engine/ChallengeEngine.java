@@ -1,10 +1,21 @@
 package com.aether.quests.engine;
 
+import com.aether.action.ActionKeys;
 import com.aether.action.ActionResult;
+import com.aether.action.ActionType;
+import com.aether.action.ConditionType;
 import com.aether.action.EvalContext;
-import com.aether.advancement.delivery.RewardDisplay;
+import com.aether.action.delivery.RewardDisplay;
+import com.aether.action.meta.ParamSpec;
 import com.aether.advancement.model.TeamDisbandPolicy;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.InteractiveSettlement;
+import com.aether.objective.ObjectiveDispatchIndex;
+import com.aether.objective.ObjectiveEvaluator;
+import com.aether.objective.ObjectiveRuntimeBinding;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveValidator;
+import com.aether.objective.PapiObjective;
+import com.aether.objective.SubmitOutcome;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.ValidationReport;
 import com.aether.quests.api.event.ChallengeCompleteEvent;
@@ -17,13 +28,11 @@ import com.aether.runtime.PaperRuntime;
 import com.aether.text.placeholder.registry.CompiledExpansion;
 import com.aether.text.placeholder.registry.PlaceholderModuleBuilder;
 import com.aether.trigger.bus.PlayerInterestIndex;
-import com.aether.trigger.bus.TriggerBus;
 import com.aether.trigger.bus.TriggerSignal;
 import com.aether.trigger.scope.ScopeRegistry;
 import com.aether.trigger.scope.ScopeType;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
-import org.bukkit.event.EventPriority;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
@@ -79,10 +88,9 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     private final ProgressModes modes;
     private final ProgressStorage storage;
     private final ChallengeCatalogCompiler compiler;
-    private final ChallengeSubmissionProcessor submissionProcessor;
+    private final ObjectiveRuntimeBinding runtimeBinding;
     private final Map<Source, Pack> packs = new LinkedHashMap<>();
     private final Map<Source, AutoCloseable> packHandles = new HashMap<>();
-    private final Map<String, TriggerBus.Subscription> subscriptions = new HashMap<>();
     private final List<AutoCloseable> engineHandles = new ArrayList<>();
     private final ConcurrentHashMap<String, Boolean> enabledOverrides = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, BitSet> playerInterest = new ConcurrentHashMap<>();
@@ -98,22 +106,24 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         this.modes = Objects.requireNonNull(modes, "modes");
         this.storage = Objects.requireNonNull(storage, "storage");
         this.compiler = new ChallengeCatalogCompiler(modes);
-        this.submissionProcessor = new ChallengeSubmissionProcessor(modes, storage);
+        this.runtimeBinding = new ObjectiveRuntimeBinding(
+                modes.host, modes.bus, modes.spatial, interestIndex, this::onSignal, this::evaluatePapi);
         registerActionWords();
         engineHandles.add(modes.scopes.listen(modes.host, this::onScopeEvent));
     }
 
     private void registerActionWords() {
         var registry = modes.actions.registry();
-        engineHandles.add(registry.registerCondition("challenge_done", (ctx, raw) ->
-                ctx.player() != null && isCompleted(ctx.player().getUniqueId(), raw.trim())));
-        engineHandles.add(registry.registerPrefixCompiler("complete_challenge", raw -> ctx -> {
+        engineHandles.add(registry.register(ConditionType.of(ActionKeys.of(modes.host, "challenge_done"), "progress",
+                (ctx, raw) -> ctx.player() != null && isCompleted(ctx.player().getUniqueId(), raw.trim()),
+                ParamSpec.ref("challenge", true, "challenge"))));
+        engineHandles.add(registry.register(ActionType.progress(ActionKeys.of(modes.host, "complete_challenge"), raw -> ctx -> {
             if (ctx.player() == null) return ActionResult.fail("PLAYER_REQUIRED", null);
             String id = ctx.expand(raw).trim();
             return complete(ctx.player().getUniqueId(), id)
                     ? ActionResult.CONTINUE
                     : ActionResult.fail("CHALLENGE_NOT_FOUND", null);
-        }));
+        }, ParamSpec.ref("challenge", true, "challenge"))));
     }
 
     @Override
@@ -174,27 +184,19 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     }
 
     private void installCatalog(Catalog next) {
-        var added = new HashMap<String, TriggerBus.Subscription>();
-        try {
-            for (String trigger : next.dispatchByTrigger().keySet()) {
-                if (!subscriptions.containsKey(trigger)) {
-                    added.put(trigger, modes.bus.subscribe(modes.host, trigger, EventPriority.MONITOR, true,
-                            null, interestIndex, this::onSignal));
-                }
-            }
-        } catch (RuntimeException error) {
-            added.values().forEach(TriggerBus.Subscription::close);
-            throw error;
-        }
+        runtimeBinding.reconfigure(next.dispatchByTrigger().keySet(), next.spatialRegistrations(), hasActivePapi(next));
         this.catalog = next;
-        subscriptions.putAll(added);
-        subscriptions.entrySet().removeIf(entry -> {
-            if (next.dispatchByTrigger().containsKey(entry.getKey())) return false;
-            entry.getValue().close();
-            return true;
-        });
         playerInterest.clear();
         rebuildOnlineSnapshots();
+    }
+
+    private boolean hasActivePapi(Catalog snap) {
+        ObjectiveDispatchIndex<ObjRef> idx = snap.dispatchByTrigger().get(PapiObjective.ID);
+        if (idx == null || idx.isEmpty()) return false;
+        for (ObjRef ref : idx.all()) {
+            if (isEnabledIn(snap, ref.definition())) return true;
+        }
+        return false;
     }
 
     // ---------- Read Queries ----------
@@ -216,6 +218,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         Objects.requireNonNull(id, "id");
         if (enabled == null) enabledOverrides.remove(id);
         else enabledOverrides.put(id, enabled);
+        runtimeBinding.syncPapi(hasActivePapi(catalog));
         playerInterest.clear();
         rebuildOnlineSnapshots();
     }
@@ -383,16 +386,30 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
 
             previouslyUnlockedNextTiers = snapshotUnlockedHigherTiers(snap, def, owner, player);
 
+            if (!ObjectiveValidator.hasUnfinishedInteractive(def.objectives(), state.criteria())) {
+                return SubmitOutcome.fail(SubmitOutcome.REASON_NO_INTERACTIVE);
+            }
+
             if (!def.atomicSubmit()) {
-                // Non-atomic incremental submission on iteration 0
-                var partialResult = submissionProcessor.submitIncrementalLocked(snap, player, def, owner, state, now);
-                if (partialResult.progressed() && !partialResult.completed()) {
-                    rebuildPlayerState(player);
-                    notifyHud(player, def, sumCriteria(def.objectives(), partialResult.newCriteria()), def.totalTarget(), false);
+                var incReq = new InteractiveSettlement.Request(
+                        modes.host, player, modes.actions, def.objectives(), state.criteria(),
+                        idx -> "chl:" + def.id() + "/" + idx, snap.scanners(),
+                        "aether-quests",
+                        "chl-inc/" + owner.type() + "/" + owner.serializedId() + "/" + def.id() + "/" + state.version(),
+                        "challenge:" + def.id()
+                );
+                var partialResult = InteractiveSettlement.settleIncremental(incReq, null);
+                if (!partialResult.progressed()) {
                     return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
                 }
-                if (!partialResult.completed()) {
-                    return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
+                boolean done = ObjectiveEvaluator.satisfiedCount(def.objectives(), partialResult.afterCriteria())
+                        == def.objectives().size();
+                if (!done) {
+                    storage.putChallenge(owner, def.id(), state.withCriteria(partialResult.afterCriteria()));
+                    rebuildPlayerState(player);
+                    notifyHud(player, def, ObjectiveEvaluator.sumCriteria(def.objectives(), partialResult.afterCriteria()),
+                            def.totalTarget(), false);
+                    return SubmitOutcome.partialProgress();
                 }
                 finished = 1;
                 prevCount = state.completionCount();
@@ -400,20 +417,48 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
                 preparedBatch.add(prepareCompletionReward(player, def, owner, prevCount, now));
                 state = new ChallengeState(newCount, now, now + def.cooldownMillis(), List.of(), state.version() + 1);
                 storage.putChallenge(owner, def.id(), state);
-                // If batch requested more than 1 and repeatable without cooldown, try remaining atomic iterations
                 if (desired > 1) {
-                    int extra = submissionProcessor.submitAtomicBatchLocked(snap, player, def, owner, state, desired - 1,
-                            exactCountRequired, now, preparedBatch, this::prepareCompletionReward);
-                    finished += extra;
-                    newCount = prevCount + finished;
+                    final ChallengeState baseState = state;
+                    var batchReq = new InteractiveSettlement.Request(
+                            modes.host, player, modes.actions, def.objectives(), List.of(),
+                            idx -> "chl:" + def.id() + "/" + idx, snap.scanners(),
+                            "aether-quests",
+                            "chl-pay/" + owner.type() + "/" + owner.serializedId() + "/" + def.id() + "/" + baseState.version(),
+                            "challenge:" + def.id()
+                    );
+                    var extraBatch = new ArrayList<ProgressModes.PreparedRewards>();
+                    var extraOutcome = InteractiveSettlement.settleAtomicBatch(batchReq, desired - 1, exactCountRequired,
+                            count -> prepareBatchRewards(extraBatch, player, def, owner, baseState.completionCount(), count, now));
+                    if (extraOutcome.succeeded()) {
+                        int extra = extraOutcome.completedIterations();
+                        storage.putChallenge(owner, def.id(), new ChallengeState(
+                                baseState.completionCount() + extra, now, now + def.cooldownMillis(),
+                                List.of(), baseState.version() + 1));
+                        preparedBatch.addAll(extraBatch);
+                        finished += extra;
+                        newCount = prevCount + finished;
+                    }
                 }
             } else {
-                finished = submissionProcessor.submitAtomicBatchLocked(snap, player, def, owner, state, desired,
-                        exactCountRequired, now, preparedBatch, this::prepareCompletionReward);
-                if (finished == 0) {
+                final ChallengeState baseState = state;
+                var batchReq = new InteractiveSettlement.Request(
+                        modes.host, player, modes.actions, def.objectives(), baseState.criteria(),
+                        idx -> "chl:" + def.id() + "/" + idx, snap.scanners(),
+                        "aether-quests",
+                        "chl-pay/" + owner.type() + "/" + owner.serializedId() + "/" + def.id() + "/" + baseState.version(),
+                        "challenge:" + def.id()
+                );
+                var batchOut = new ArrayList<ProgressModes.PreparedRewards>();
+                var outcome = InteractiveSettlement.settleAtomicBatch(batchReq, desired, exactCountRequired,
+                        count -> prepareBatchRewards(batchOut, player, def, owner, baseState.completionCount(), count, now));
+                if (!outcome.succeeded()) {
                     return SubmitOutcome.fail(SubmitOutcome.REASON_INSUFFICIENT);
                 }
+                finished = outcome.completedIterations();
                 newCount = prevCount + finished;
+                storage.putChallenge(owner, def.id(), new ChallengeState(
+                        newCount, now, now + def.cooldownMillis(), List.of(), baseState.version() + 1));
+                preparedBatch.addAll(batchOut);
             }
         }
 
@@ -434,7 +479,37 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         return SubmitOutcome.ok(finished, overflow);
     }
 
-    // ---------- Passive Signal Dispatch ----------
+    // ---------- Passive Signal, Spatial, PAPI & Stateful Dispatch ----------
+
+    public void scanStateful(Player player) {
+        if (modes.closed || player == null) return;
+        Catalog snap = this.catalog;
+        var registry = modes.objectiveRegistry();
+        for (ObjRef ref : snap.statefulRefs()) {
+            Definition def = ref.definition();
+            if (!isEnabledIn(snap, def)) continue;
+            ObjectiveSpec obj = def.objectives().get(ref.index());
+            TriggerSignal sampleSignal = ObjectiveEvaluator.sampleStateful(obj, player, registry);
+            if (sampleSignal != null) {
+                applyPassiveSignal(snap, def, player, sampleSignal);
+            }
+        }
+    }
+
+    private void evaluatePapi(Player player) {
+        if (modes.closed || player == null) return;
+        Catalog snap = this.catalog;
+        ObjectiveDispatchIndex<ObjRef> idx = snap.dispatchByTrigger().get(PapiObjective.ID);
+        if (idx == null || idx.isEmpty()) return;
+        var signal = TriggerSignal.of(PapiObjective.ID, player, Map.of(), 0.0);
+        Set<Definition> visited = idx.all().length > 1 ? new LinkedHashSet<>(idx.all().length) : null;
+        for (ObjRef ref : idx.all()) {
+            Definition def = ref.definition();
+            if (visited != null && !visited.add(def)) continue;
+            if (!isEnabledIn(snap, def)) continue;
+            applyPassiveSignal(snap, def, player, signal);
+        }
+    }
 
     private void onSignal(TriggerSignal signal) {
         Player actor = signal.actor();
@@ -443,12 +518,15 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         ObjectiveDispatchIndex<ObjRef> index = snap.dispatchByTrigger().get(signal.triggerId());
         if (index == null || index.isEmpty()) return;
 
+        String targetObj = signal.variable(TriggerSignal.OBJECTIVE);
         ObjRef[] candidates = index.candidates(signal);
         if (candidates.length == 0) return;
 
         Set<Definition> visited = candidates.length > 1 ? new LinkedHashSet<>(candidates.length) : null;
         for (int i = 0; i < candidates.length; i++) {
-            Definition def = candidates[i].definition();
+            ObjRef ref = candidates[i];
+            if (targetObj != null && !targetObj.equals(ref.objectiveId())) continue;
+            Definition def = ref.definition();
             if (visited != null && !visited.add(def)) continue;
             if (!isEnabledIn(snap, def)) continue;
             applyPassiveSignal(snap, def, actor, signal);
@@ -479,11 +557,12 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
             if (!isChallengeUnlocked(snap, def, owner, actor)) return;
             if (!def.requirements().test(signal)) return;
 
-            List<Double> nextCriteria = ProgressModes.advance(def.objectives(), current.criteria(), signal, signal, actor);
+            List<Double> nextCriteria = ObjectiveEvaluator.advanceAll(
+                    def.objectives(), current.criteria(), signal, signal, actor, idx -> "chl:" + def.id() + "/" + idx);
             if (nextCriteria == null) return;
             progressed = true;
 
-            if (ProgressModes.satisfied(def.objectives(), nextCriteria) == def.objectives().size()) {
+            if (ObjectiveEvaluator.satisfiedCount(def.objectives(), nextCriteria) == def.objectives().size()) {
                 prevUnlocked = snapshotUnlockedHigherTiers(snap, def, owner, actor);
                 try {
                     prepared = prepareCompletionReward(actor, def, owner, current.completionCount(), now);
@@ -606,7 +685,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
                     criteria.add(existing);
                 }
             }
-            if (ProgressModes.satisfied(def.objectives(), criteria) == def.objectives().size()) {
+            if (ObjectiveEvaluator.satisfiedCount(def.objectives(), criteria) == def.objectives().size()) {
                 completedNow = true;
             } else {
                 storage.putChallenge(owner, def.id(), current.withCriteria(criteria));
@@ -775,6 +854,28 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
 
     // ---------- Reward Batching & Helpers ----------
 
+    private boolean prepareBatchRewards(
+            List<ProgressModes.PreparedRewards> out,
+            Player player,
+            Definition def,
+            Owner owner,
+            int baseCompletions,
+            int count,
+            long now
+    ) {
+        out.clear();
+        try {
+            for (int i = 0; i < count; i++) {
+                out.add(prepareCompletionReward(player, def, owner, baseCompletions + i, now));
+            }
+            return true;
+        } catch (RuntimeException invalid) {
+            modes.host.getSLF4JLogger().warn("Invalid reward configuration for challenge {}", def.id(), invalid);
+            out.clear();
+            return false;
+        }
+    }
+
     private ProgressModes.PreparedRewards prepareCompletionReward(
             Player player, Definition def, Owner owner, int priorCompletions, long now
     ) {
@@ -813,6 +914,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     // ---------- Snapshots, Interest Index & Placeholders ----------
 
     void onPlayerLoaded(Player player) {
+        scanStateful(player);
         rebuildPlayerState(player);
     }
 
@@ -862,7 +964,6 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
         BitSet bits = new BitSet();
         long now = modes.clock.millis();
         for (var entry : snap.dispatchByTrigger().entrySet()) {
-            int slot = modes.bus.slotOf(entry.getKey());
             for (ObjRef ref : entry.getValue().all()) {
                 Definition def = ref.definition();
                 if (!isEnabledIn(snap, def)) continue;
@@ -873,7 +974,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
                 if (!def.repeatable() && state.completionCount() > 0) continue;
                 if (def.maxTimes() > 0 && state.completionCount() >= def.maxTimes()) continue;
                 if (!isChallengeUnlocked(snap, def, owner, player)) continue;
-                bits.set(slot);
+                ObjectiveRuntimeBinding.markInterest(bits, modes.bus, entry.getKey());
                 break;
             }
         }
@@ -955,7 +1056,7 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     // ---------- Static Utilities ----------
 
     static boolean hasConsumingObjective(Definition def) {
-        return ChallengeSubmissionProcessor.hasConsumingObjective(def);
+        return ObjectiveValidator.hasConsumingObjective(def.objectives());
     }
 
     private boolean isEnabledIn(Catalog snap, Definition def) {
@@ -968,18 +1069,12 @@ public final class ChallengeEngine implements ChallengeService, AutoCloseable {
     }
 
     private static double sumCriteria(List<ObjectiveSpec> objectives, List<Double> criteria) {
-        double sum = 0.0;
-        for (int i = 0; i < objectives.size(); i++) {
-            double v = i < criteria.size() ? criteria.get(i) : 0.0;
-            sum += Math.min(v, objectives.get(i).target());
-        }
-        return sum;
+        return ObjectiveEvaluator.sumCriteria(objectives, criteria);
     }
 
     @Override
     public synchronized void close() {
-        subscriptions.values().forEach(TriggerBus.Subscription::close);
-        subscriptions.clear();
+        runtimeBinding.close();
         for (AutoCloseable handle : engineHandles) {
             try {
                 handle.close();

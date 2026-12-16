@@ -11,7 +11,7 @@ dependencies {
     for (module in listOf(
         libs.aether.action, libs.aether.advancement, libs.aether.command, libs.aether.config,
         libs.aether.database, libs.aether.dialog, libs.aether.gui, libs.aether.item,
-        libs.aether.packet, libs.aether.runtime, libs.aether.text, libs.aether.trigger,
+        libs.aether.objective, libs.aether.packet, libs.aether.runtime, libs.aether.text, libs.aether.trigger,
         libs.aether.economy
     )) {
         compileOnly(module)

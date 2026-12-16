@@ -23,6 +23,7 @@ import com.aether.runtime.scheduler.AetherScheduler;
 import com.aether.text.TagArgs;
 import com.aether.trigger.action.TriggerActionLibrary;
 import com.aether.trigger.builtin.ExternalSignalChannel;
+import com.aether.trigger.meta.StudioManifestExporter;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
 import org.bukkit.Bukkit;
@@ -731,6 +732,23 @@ public final class AdvancementAdminCommands {
             } catch (Exception error) {
                 host.getSLF4JLogger().warn("Failed to export JSON schemas", error);
                 messages.sendArgs(sender, "admin.schema-failed", "error",
+                        error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+            }
+        });
+    }
+
+    @Sub("admin studio-export")
+    public void studioExport(CommandSender sender) {
+        scheduler.runAsync(() -> {
+            try {
+                StudioManifestExporter.export(host, root, engine.triggers(), b -> {
+                    savedItems.snapshot().forEach(b::addSavedItem);
+                    b.putExtra("scopes", List.of("PLAYER", "ISLAND", "TEAM", "SERVER"));
+                });
+                messages.sendArgs(sender, "admin.studio-exported");
+            } catch (Exception error) {
+                host.getSLF4JLogger().warn("Failed to export Aether Studio manifest", error);
+                messages.sendArgs(sender, "admin.studio-failed", "error",
                         error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
             }
         });

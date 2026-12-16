@@ -1,18 +1,24 @@
 package com.aether.quests.plugin;
 
-import com.aether.action.Action;
+import com.aether.objective.ObjectiveGroup;
+
+import com.aether.action.ActionRegistry;
 import com.aether.action.ConditionExpr;
 import com.aether.action.ReactionPlan;
 import com.aether.action.ReactionSpec;
+import com.aether.trigger.filter.AntiAbusePolicy;
+import org.bukkit.GameMode;
+import java.util.EnumSet;
+import java.util.Set;
 import com.aether.advancement.config.DeclarativeAdvancementLoader;
-import com.aether.advancement.config.GroupDefinitions;
-import com.aether.advancement.config.ValidationDiagnostic;
+import com.aether.action.GroupDefinitions;
+import com.aether.objective.ValidationDiagnostic;
 import com.aether.advancement.model.AdvancementNodeDef;
 import com.aether.advancement.model.AdvancementNodeDef.ClaimMode;
 import com.aether.advancement.model.MemberLeavePolicy;
 import com.aether.advancement.model.PointMilestoneDef;
 import com.aether.advancement.model.TeamDisbandPolicy;
-import com.aether.advancement.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveSpec;
 import com.aether.quests.api.ChallengeService;
 import com.aether.quests.api.QuestService;
 import com.aether.quests.engine.ProgressFeedbackHud;
@@ -58,7 +64,8 @@ public final class ProgressDefinitions {
             boolean questsEnabled,
             DeclarativeAdvancementLoader.Settings advancementSettings,
             ProgressModes.Config modesConfig,
-            GroupDefinitions groups
+            GroupDefinitions groups,
+            Set<GameMode> ignoredGameModes
     ) {
         public static final PluginConfig DEFAULT = new PluginConfig(
                 "zh_CN",
@@ -68,7 +75,8 @@ public final class ProgressDefinitions {
                 true,
                 DeclarativeAdvancementLoader.Settings.DEFAULT,
                 ProgressModes.Config.DEFAULT,
-                GroupDefinitions.EMPTY
+                GroupDefinitions.EMPTY,
+                AntiAbusePolicy.DEFAULT_IGNORED_GAME_MODES
         );
 
         public PluginConfig {
@@ -78,6 +86,8 @@ public final class ProgressDefinitions {
                     ? DeclarativeAdvancementLoader.Settings.DEFAULT : advancementSettings;
             modesConfig = modesConfig == null ? ProgressModes.Config.DEFAULT : modesConfig;
             groups = groups == null ? GroupDefinitions.EMPTY : groups;
+            ignoredGameModes = ignoredGameModes == null
+                    ? AntiAbusePolicy.DEFAULT_IGNORED_GAME_MODES : Set.copyOf(ignoredGameModes);
         }
     }
 
@@ -130,10 +140,10 @@ public final class ProgressDefinitions {
         }
     }
 
-    private final Action.Registry actions;
-    private final DeclarativeAdvancementLoader objectives;
+    private final ActionRegistry actions;
+    private final com.aether.objective.ObjectiveParser objectives;
 
-    public ProgressDefinitions(Action.Registry actions, DeclarativeAdvancementLoader objectives) {
+    public ProgressDefinitions(ActionRegistry actions, com.aether.objective.ObjectiveParser objectives) {
         this.actions = Objects.requireNonNull(actions, "actions");
         this.objectives = Objects.requireNonNull(objectives, "objectives");
     }
@@ -267,12 +277,26 @@ public final class ProgressDefinitions {
         int defaultPointsIfZero = safeInt(lbSec, "default-points-if-zero", 0, 0,
                 "leaderboard.default-points-if-zero", errors);
 
+        Set<GameMode> ignoredGameModes = AntiAbusePolicy.DEFAULT_IGNORED_GAME_MODES;
+        try {
+            Map<String, Object> abuseSec = safeMap(root.get("anti-abuse"), "anti-abuse", errors);
+            if (abuseSec.containsKey("ignore-game-modes")) {
+                var parsed = EnumSet.noneOf(GameMode.class);
+                for (Object item : list(abuseSec.get("ignore-game-modes"))) {
+                    parsed.add(GameMode.valueOf(String.valueOf(item).trim().toUpperCase(Locale.ROOT)));
+                }
+                ignoredGameModes = Set.copyOf(parsed);
+            }
+        } catch (Exception error) {
+            errors.add(ValidationDiagnostic.error("config.yml", "anti-abuse.ignore-game-modes", error.getMessage()));
+        }
+
         var advSettings = new DeclarativeAdvancementLoader.Settings(
                 hideVanilla, claimMode, overflowChannel, silhouetteIcon, milestones);
         var modesConfig = new ProgressModes.Config(
                 questLimit, maxBatch, zoneId, hudThrottleMs, hudMode, defaultPointsIfZero);
         var pluginConfig = new PluginConfig(
-                locale, aliases, advEnabled, chlEnabled, qstEnabled, advSettings, modesConfig, groups);
+                locale, aliases, advEnabled, chlEnabled, qstEnabled, advSettings, modesConfig, groups, ignoredGameModes);
         return new ConfigLoadResult(pluginConfig, errors);
     }
 
@@ -408,19 +432,21 @@ public final class ProgressDefinitions {
         if (rawStages.isEmpty()) {
             throw new IllegalArgumentException("Quest requires at least one stage");
         }
+        boolean defaultAtomic = flag(node, "atomic-submit", false);
         var stages = new ArrayList<QuestService.Stage>(rawStages.size());
         for (int i = 0; i < rawStages.size(); i++) {
             Map<String, Object> stage = map(rawStages.get(i));
             String stageId = text(stage, "id", "stage_" + (i + 1));
             List<ObjectiveSpec> stageObjs = readObjectives(stage, groups);
-            AdvancementNodeDef.ObjectiveGroup mode = enumValue(
-                    AdvancementNodeDef.ObjectiveGroup.class, stage.get("objective-mode"),
-                    AdvancementNodeDef.ObjectiveGroup.ALL);
+            com.aether.objective.ObjectiveGroup mode = enumValue(
+                    com.aether.objective.ObjectiveGroup.class, stage.get("objective-mode"),
+                    com.aether.objective.ObjectiveGroup.ALL);
             int minObj = integer(stage, "min-objectives", 1);
+            boolean stageAtomic = flag(stage, "atomic-submit", defaultAtomic);
             ReactionPlan onComplete = compileReactions(stage.get("on-complete"), groups);
             String stageTitle = nullableText(stage, "title");
             String stageDesc = nullableText(stage, "description");
-            stages.add(new QuestService.Stage(stageId, stageObjs, mode, minObj, onComplete, stageTitle, stageDesc));
+            stages.add(new QuestService.Stage(stageId, stageObjs, mode, minObj, stageAtomic, onComplete, stageTitle, stageDesc));
         }
 
         boolean autoStart = flag(node, "auto-start", false);

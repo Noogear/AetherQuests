@@ -1,13 +1,17 @@
 package com.aether.quests.engine;
 
-import com.aether.advancement.config.ValidationDiagnostic;
-import com.aether.advancement.objective.InteractiveTriggerChannel;
-import com.aether.advancement.objective.ObjectiveSpec;
-import com.aether.item.ItemMatcher;
+import com.aether.objective.ValidationDiagnostic;
+import com.aether.objective.InteractiveTriggerChannel;
+import com.aether.objective.NearbyBlockScanner;
+import com.aether.objective.ObjectiveDispatchIndex;
+import com.aether.objective.ObjectiveRuntimeBinding;
+import com.aether.objective.ObjectiveSpec;
+import com.aether.objective.ObjectiveValidator;
 import com.aether.quests.api.ChallengeService.Definition;
 import com.aether.quests.api.ChallengeService.Pack;
 import com.aether.quests.api.ChallengeService.Tier;
 import com.aether.quests.api.ValidationReport;
+import com.aether.trigger.builtin.SpatialRegionChannel;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -21,11 +25,16 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Pack validator and catalog compiler extracted from {@link ChallengeEngine}.
+ * Pack validator and catalog compiler extracted from {@link ChallengeEngine},
+ * backed by unified {@link ObjectiveValidator} and {@link ObjectiveDispatchIndex}.
  */
 final class ChallengeCatalogCompiler {
 
-    record ObjRef(Definition definition, int index) {}
+    record ObjRef(Definition definition, int index) {
+        String objectiveId() {
+            return "chl:" + definition.id() + "/" + index;
+        }
+    }
 
     record Catalog(
             List<Tier> orderedTiers,
@@ -33,9 +42,12 @@ final class ChallengeCatalogCompiler {
             Map<String, Definition> defsById,
             Map<String, List<Definition>> defsByTier,
             Map<String, ObjectiveDispatchIndex<ObjRef>> dispatchByTrigger,
+            List<ObjRef> statefulRefs,
+            List<ObjectiveRuntimeBinding.SpatialRegistration> spatialRegistrations,
             Map<ObjectiveSpec, NearbyBlockScanner> scanners
     ) {
-        static final Catalog EMPTY = new Catalog(List.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+        static final Catalog EMPTY = new Catalog(
+                List.of(), Map.of(), Map.of(), Map.of(), Map.of(), List.of(), List.of(), Map.of());
     }
 
     private final ProgressModes modes;
@@ -75,10 +87,13 @@ final class ChallengeCatalogCompiler {
                 }
             }
             for (int i = 0; i < def.objectives().size(); i++) {
-                validateObjective(path + ".objectives[" + i + "]", def.objectives().get(i), errors, warnings);
+                ObjectiveValidator.validate("challenges", path + ".objectives[" + i + "]",
+                        def.objectives().get(i), modes.bus::isRegistered, errors, null);
             }
-            if (def.repeatable() && def.cooldownMillis() == 0 && !ChallengeSubmissionProcessor.hasConsumingObjective(def)) {
-                warnings.add("Challenge '" + def.id() + "' is repeatable without consuming objectives or cooldown; batch submissions will be capped to 1.");
+            if (def.repeatable() && def.cooldownMillis() == 0
+                    && !ObjectiveValidator.hasConsumingObjective(def.objectives())) {
+                warnings.add("Challenge '" + def.id()
+                        + "' is repeatable without consuming objectives or cooldown; batch submissions will be capped to 1.");
             }
         }
         return new ValidationReport(errors, warnings);
@@ -91,6 +106,8 @@ final class ChallengeCatalogCompiler {
         var defsById = new LinkedHashMap<String, Definition>();
         var defsByTier = new HashMap<String, List<Definition>>();
         var refsByTrigger = new HashMap<String, List<ObjRef>>();
+        var statefulRefs = new ArrayList<ObjRef>();
+        var spatialRegs = new ArrayList<ObjectiveRuntimeBinding.SpatialRegistration>();
         var scanners = new HashMap<ObjectiveSpec, NearbyBlockScanner>();
 
         for (Pack pack : allPacks) {
@@ -122,17 +139,25 @@ final class ChallengeCatalogCompiler {
                 }
                 for (int i = 0; i < def.objectives().size(); i++) {
                     ObjectiveSpec obj = def.objectives().get(i);
-                    validateObjective(path + ".objectives[" + i + "]", obj, errors, warnings);
-                    if (InteractiveTriggerChannel.NEARBY_SCAN.equals(obj.triggerId())) {
-                        try {
-                            scanners.putIfAbsent(obj, new NearbyBlockScanner(obj));
-                        } catch (IllegalArgumentException ignored) {
-                            // Already recorded in errors
+                    ObjectiveValidator.validate("challenges", path + ".objectives[" + i + "]",
+                            obj, modes.bus::isRegistered, errors, scanners);
+                    String trigger = obj.triggerId();
+                    if (!InteractiveTriggerChannel.isInteractive(trigger)) {
+                        var ref = new ObjRef(def, i);
+                        refsByTrigger.computeIfAbsent(trigger, _ -> new ArrayList<>()).add(ref);
+                        if (obj.stateful()) {
+                            statefulRefs.add(ref);
                         }
-                    } else if (!obj.triggerId().startsWith("interactive:")) {
-                        refsByTrigger.computeIfAbsent(obj.triggerId(), _ -> new ArrayList<>())
-                                .add(new ObjRef(def, i));
+                        if (SpatialRegionChannel.isSpatial(trigger)) {
+                            spatialRegs.add(new ObjectiveRuntimeBinding.SpatialRegistration(
+                                    ref.objectiveId(), trigger, obj.params()));
+                        }
                     }
+                }
+                if (def.repeatable() && def.cooldownMillis() == 0
+                        && !ObjectiveValidator.hasConsumingObjective(def.objectives())) {
+                    warnings.add("Challenge '" + def.id()
+                            + "' is repeatable without consuming objectives or cooldown; batch submissions will be capped to 1.");
                 }
             }
         }
@@ -158,49 +183,9 @@ final class ChallengeCatalogCompiler {
                 Map.copyOf(defsById),
                 Map.copyOf(frozenByTier),
                 Map.copyOf(dispatch),
+                List.copyOf(statefulRefs),
+                List.copyOf(spatialRegs),
                 Map.copyOf(scanners)
         );
-    }
-
-    private void validateObjective(String path, ObjectiveSpec objective,
-                                   List<ValidationDiagnostic> errors, List<String> warnings) {
-        String trigger = objective.triggerId();
-        if (trigger.startsWith("interactive:")) {
-            switch (trigger) {
-                case InteractiveTriggerChannel.CHECKMARK -> {}
-                case InteractiveTriggerChannel.SUBMIT_ITEM -> {
-                    Object rawItem = objective.params().get("item");
-                    if (rawItem == null || !ItemMatcher.parseObject(rawItem).isValid()) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "interactive:submit_item requires a valid 'item' matcher, got: " + rawItem));
-                    }
-                }
-                case InteractiveTriggerChannel.SUBMIT_CURRENCY -> {
-                    Object rawCurrency = objective.params().get("currency");
-                    if (rawCurrency != null && rawCurrency.toString().isBlank()) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "interactive:submit_currency 'currency' must not be blank"));
-                    }
-                }
-                case InteractiveTriggerChannel.SUBMIT_EXP -> {
-                    if (objective.target() < 1.0) {
-                        errors.add(ValidationDiagnostic.error("challenges", path,
-                                "interactive:submit_exp target must be >= 1"));
-                    }
-                }
-                case InteractiveTriggerChannel.NEARBY_SCAN -> {
-                    try {
-                        new NearbyBlockScanner(objective);
-                    } catch (IllegalArgumentException invalid) {
-                        errors.add(ValidationDiagnostic.error("challenges", path, invalid.getMessage()));
-                    }
-                }
-                default -> errors.add(ValidationDiagnostic.error("challenges", path,
-                        "Unsupported interactive challenge channel: " + trigger));
-            }
-        } else if (!modes.bus.isRegistered(trigger)) {
-            errors.add(ValidationDiagnostic.error("challenges", path,
-                    "Unknown trigger channel: " + trigger));
-        }
     }
 }

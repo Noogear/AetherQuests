@@ -7,19 +7,17 @@ import com.aether.action.ReactionCancellation;
 import com.aether.action.ReactionPlan;
 import com.aether.runtime.TypedKey;
 import com.aether.advancement.AdvancementService;
-import com.aether.advancement.delivery.DeliveryRequest;
-import com.aether.advancement.delivery.DeliveryResult;
-import com.aether.advancement.delivery.DisplayableReward;
-import com.aether.advancement.delivery.ItemReward;
-import com.aether.advancement.delivery.PreparedReward;
-import com.aether.advancement.delivery.RewardDeliveryChannel;
-import com.aether.advancement.delivery.RewardDisplay;
+import com.aether.action.delivery.DeliveryRequest;
+import com.aether.action.delivery.DeliveryResult;
+import com.aether.action.delivery.DisplayableReward;
+import com.aether.action.delivery.ItemReward;
+import com.aether.action.delivery.PreparedReward;
+import com.aether.action.delivery.RewardDeliveryChannel;
+import com.aether.action.delivery.RewardDisplay;
 import com.aether.advancement.event.AdvancementCompleteEvent;
 import com.aether.advancement.event.AdvancementProgressEvent;
-import com.aether.advancement.objective.ObjectiveMatcher;
-import com.aether.advancement.objective.ObjectiveMode;
-import com.aether.advancement.objective.ObjectiveSpec;
-import com.aether.advancement.objective.PapiObjective;
+import com.aether.objective.ObjectiveRegistry;
+import com.aether.objective.ObjectiveValidator;
 import com.aether.advancement.scope.TeamAdvancementPolicy;
 import com.aether.database.AetherDatabase;
 import com.aether.item.InventoryOps;
@@ -36,8 +34,8 @@ import com.aether.text.placeholder.registry.CachePolicy;
 import com.aether.text.placeholder.registry.CompiledExpansion;
 import com.aether.trigger.TriggerService;
 import com.aether.trigger.action.TriggerActionLibrary;
+import com.aether.trigger.builtin.SpatialRegionChannel;
 import com.aether.trigger.bus.TriggerBus;
-import com.aether.trigger.bus.TriggerSignal;
 import com.aether.trigger.scope.ScopeRegistry;
 import com.aether.trigger.scope.ScopeType;
 import com.aether.trigger.state.ScopedStateStore;
@@ -117,6 +115,7 @@ public final class ProgressModes implements Listener, AutoCloseable {
 
     final Plugin host;
     final @Nullable TriggerService triggers;
+    final @Nullable SpatialRegionChannel spatial;
     final TriggerBus bus;
     final ScopeRegistry scopes;
     final TriggerActionLibrary actions;
@@ -157,8 +156,18 @@ public final class ProgressModes implements Listener, AutoCloseable {
                   TriggerActionLibrary actions, Supplier<@Nullable ScopedStateStore> stateSupplier,
                   AetherDatabase database, @Nullable AdvancementService advancements, Config config,
                   Clock clock, ProgressStorage.ItemCodec itemCodec, boolean attachServerHooks) throws SQLException {
+        this(host, triggers, triggers == null ? null : triggers.spatial(), bus, scopes, actions, stateSupplier,
+                database, advancements, config, clock, itemCodec, attachServerHooks);
+    }
+
+    ProgressModes(Plugin host, @Nullable TriggerService triggers, @Nullable SpatialRegionChannel spatial,
+                  TriggerBus bus, ScopeRegistry scopes,
+                  TriggerActionLibrary actions, Supplier<@Nullable ScopedStateStore> stateSupplier,
+                  AetherDatabase database, @Nullable AdvancementService advancements, Config config,
+                  Clock clock, ProgressStorage.ItemCodec itemCodec, boolean attachServerHooks) throws SQLException {
         this.host = Objects.requireNonNull(host, "host");
         this.triggers = triggers;
+        this.spatial = spatial;
         this.bus = Objects.requireNonNull(bus, "bus");
         this.scopes = Objects.requireNonNull(scopes, "scopes");
         this.actions = Objects.requireNonNull(actions, "actions");
@@ -167,6 +176,7 @@ public final class ProgressModes implements Listener, AutoCloseable {
         this.scheduler = new AetherScheduler(host);
         this.clock = Objects.requireNonNull(clock, "clock");
         this.config = Objects.requireNonNull(config, "config");
+        this.handles.addAll(ObjectiveValidator.ensureChannelsDeclared(host, bus));
         this.storage = new ProgressStorage(database, config.zoneId(), itemCodec);
         this.claimBoxChannel = this::deliverToClaimBox;
         this.hud = new ProgressFeedbackHud(
@@ -203,8 +213,11 @@ public final class ProgressModes implements Listener, AutoCloseable {
         Objects.requireNonNull(service, "service");
         this.advancements = service;
         handles.add(service.delivery().replace(host, "claim_box", claimBoxChannel));
-        service.setNearbyScanHook(NearbyBlockScanner::scanParams);
-        handles.add(() -> service.setNearbyScanHook(null));
+    }
+
+    @Nullable ObjectiveRegistry objectiveRegistry() {
+        AdvancementService adv = this.advancements;
+        return adv == null ? null : adv.objectives();
     }
 
     public @Nullable AdvancementService advancements() { return advancements; }
@@ -422,18 +435,6 @@ public final class ProgressModes implements Listener, AutoCloseable {
                 }
                 return Action.NOOP;
             }
-            if (action instanceof TriggerActionLibrary.GiveItem giveItem) {
-                try {
-                    ItemStack stack = giveItem.resolve(enriched);
-                    if (stack != null && !stack.isEmpty()) {
-                        items.add(stack.clone());
-                        displays.add(RewardDisplay.forItem(stack));
-                    }
-                } catch (IllegalArgumentException invalid) {
-                    host.getSLF4JLogger().warn("Invalid give_item reward in {}: {}", txSeed, invalid.getMessage());
-                }
-                return Action.NOOP;
-            }
             String txKey = txSeed + "/" + (step[0]++);
             UUID tx = UUID.nameUUIDFromBytes(txKey.getBytes(StandardCharsets.UTF_8));
             ScopedContext txBase = base.withAttachment(TriggerActionLibrary.TRANSACTION, tx);
@@ -542,7 +543,7 @@ public final class ProgressModes implements Listener, AutoCloseable {
         String sourceType = request.sourceType() == null || request.sourceType().isBlank() ? "reward" : request.sourceType();
         String sourceId = request.sourceId() == null ? "" : request.sourceId();
         storage.enqueueSplitItems(
-                request.ownerType(), request.ownerKey(), request.playerId(),
+                ScopeType.valueOf(request.ownerScope()), request.ownerKey(), request.playerId(),
                 sourceType, sourceId, request.title(), request.displays(), request.itemPreview()
         );
         return DeliveryResult.QUEUED_CLAIM_BOX;
@@ -619,69 +620,6 @@ public final class ProgressModes implements Listener, AutoCloseable {
         };
     }
 
-    // ---------- Shared Objective Advancement ----------
-
-    static @Nullable List<Double> advance(List<ObjectiveSpec> objectives, List<Double> progress,
-                                          TriggerSignal signal, EvalContext context, @Nullable Player player) {
-        ArrayList<Double> changed = null;
-        for (int index = 0; index < objectives.size(); index++) {
-            ObjectiveSpec objective = objectives.get(index);
-            if (!objective.triggerId().equals(signal.triggerId())) continue;
-            double before = index < progress.size() ? progress.get(index) : 0.0;
-            boolean replace = objective.mode() == ObjectiveMode.STATEFUL_VALUE;
-            if (!replace && before >= objective.target()) continue;
-            if (!ObjectiveMatcher.matches(objective, signal, context)) continue;
-            double after = switch (objective.mode()) {
-                case INCREMENTAL -> before + signal.amount();
-                case STATEFUL_BOOL -> objective.triggerId().equals(PapiObjective.ID)
-                        ? objective.target()
-                        : (signal.amount() > 0.0 ? objective.target() : Double.NaN);
-                case STATEFUL_VALUE -> sampleValue(objective, signal, player);
-            };
-            if (!Double.isFinite(after)) continue;
-            after = Math.min(objective.target(), Math.max(0.0, after));
-            if (after == before) continue;
-            if (changed == null) {
-                changed = new ArrayList<>(objectives.size());
-                for (int i = 0; i < objectives.size(); i++) {
-                    changed.add(i < progress.size() ? progress.get(i) : 0.0);
-                }
-            }
-            changed.set(index, after);
-        }
-        return changed;
-    }
-
-    private static double sampleValue(ObjectiveSpec objective, TriggerSignal signal, @Nullable Player player) {
-        if (objective.triggerId().equals(PapiObjective.ID) && player != null) {
-            if (objective.params().get("placeholder") instanceof String placeholder) {
-                return PapiObjective.sampleNumeric(player, placeholder);
-            }
-            return Double.NaN;
-        }
-        if (objective.params().get("value-var") instanceof String key) {
-            double num = signal.numericVariable(key);
-            if (Double.isFinite(num)) return num;
-            String value = signal.variable(key);
-            if (value == null) return Double.NaN;
-            try {
-                return Double.parseDouble(value.trim());
-            } catch (NumberFormatException invalid) {
-                return Double.NaN;
-            }
-        }
-        return signal.amount();
-    }
-
-    static int satisfied(List<ObjectiveSpec> objectives, List<Double> progress) {
-        int count = 0;
-        int limit = Math.min(objectives.size(), progress.size());
-        for (int index = 0; index < limit; index++) {
-            if (progress.get(index) >= objectives.get(index).target()) count++;
-        }
-        return count;
-    }
-
     // ---------- Scheduling Helpers ----------
 
     void runForPlayer(Player player, Runnable task) {
@@ -737,6 +675,7 @@ public final class ProgressModes implements Listener, AutoCloseable {
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
         hud.clearPlayer(event.getPlayer());
+        hud.forget(playerId);
         hudMutedCache.remove(playerId);
         fallbackPinnedRefs.remove(playerId);
         cancellations.cancelAll(playerId);

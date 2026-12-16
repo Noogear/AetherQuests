@@ -8,7 +8,7 @@ plugins {
 subprojects {
     if (name == "engine") apply(plugin = "com.aether.java25")
     group = "com.aether.quests"
-    version = "0.1.0"
+    version = providers.gradleProperty("version").orElse("0.1.0").get()
     repositories {
         mavenCentral()
         maven("https://repo.papermc.io/repository/maven-public/")

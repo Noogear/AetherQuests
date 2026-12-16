@@ -743,6 +743,9 @@ public final class AdvancementAdminCommands {
             try {
                 StudioManifestExporter.export(host, root, engine.triggers(), b -> {
                     savedItems.snapshot().forEach(b::addSavedItem);
+                    b.addDialogIds(ui.dialogIds());
+                    b.addMenuIds(ui.menuIds());
+                    b.addDialogActions(ui.dialogActionIds());
                     b.putExtra("scopes", List.of("PLAYER", "ISLAND", "TEAM", "SERVER"));
                 });
                 messages.sendArgs(sender, "admin.studio-exported");

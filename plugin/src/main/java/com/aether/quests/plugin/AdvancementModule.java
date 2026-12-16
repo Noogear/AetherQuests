@@ -24,6 +24,7 @@ import com.aether.quests.engine.ProgressModes;
 import com.aether.quests.plugin.ui.AchievementUiHost;
 import com.aether.quests.plugin.ui.AdvancementCommandRegistrar;
 import com.aether.runtime.hub.AetherServiceHub;
+import com.aether.runtime.studio.StudioDevBridgeRegistry;
 import com.aether.text.TagArgs;
 import com.aether.trigger.TriggerService;
 import com.aether.trigger.meta.StudioManifestExporter;
@@ -167,6 +168,23 @@ final class AdvancementModule {
 
         new AdvancementCommandRegistrar(host, engine, ui, root, savedItems, modes, reloader).register();
 
+        scope.track(StudioDevBridgeRegistry.sharedOrLocal(host).register(host,
+                StudioDevBridgeRegistry.PluginEndpoint.builder(host.getName())
+                        .reloadHandler(scopeArg -> {
+                            ReloadScope parsedScope = (scopeArg == null || scopeArg.isBlank())
+                                    ? ReloadScope.ALL : ReloadScope.parse(scopeArg);
+                            ValidationReport report = reloader.reload(parsedScope);
+                            return report.ok()
+                                    ? StudioDevBridgeRegistry.ReloadOutcome.success("Reloaded " + parsedScope.name().toLowerCase(Locale.ROOT)
+                                    + " (warnings=" + report.warnings().size() + ")")
+                                    : StudioDevBridgeRegistry.ReloadOutcome.failure(report.formatSummary());
+                        })
+                        .dialogPreviewer(ui::previewDialogYaml)
+                        .menuPreviewer(ui::previewMenuYaml)
+                        .dialogIds(ui::dialogIds)
+                        .menuIds(ui::menuIds)
+                        .build()));
+
         Listener manifestListener = new Listener() {
             @EventHandler
             public void onServerLoaded(ServerLoadEvent event) {
@@ -175,6 +193,9 @@ final class AdvancementModule {
                     try {
                         StudioManifestExporter.export(host, root, triggers, b -> {
                             savedItems.snapshot().forEach(b::addSavedItem);
+                            b.addDialogIds(ui.dialogIds());
+                            b.addMenuIds(ui.menuIds());
+                            b.addDialogActions(ui.dialogActionIds());
                             b.putExtra("scopes", List.of("PLAYER", "ISLAND", "TEAM", "SERVER"));
                         });
                     } catch (Exception error) {

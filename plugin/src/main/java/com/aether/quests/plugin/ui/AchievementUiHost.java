@@ -169,6 +169,27 @@ public final class AchievementUiHost implements AdvancementUiOpener, ProgressUiO
         return dialogs.open(player, id, variables);
     }
 
+    public Set<String> dialogIds() {
+        return dialogs.registry().dialogIds();
+    }
+
+    public Set<String> dialogActionIds() {
+        return dialogs.registry().actionHandlerIds();
+    }
+
+    public Set<String> menuIds() {
+        return menus.registry().menuIds();
+    }
+
+    public void previewDialogYaml(Player player, String id, String yamlContent, Map<String, Object> variables) {
+        var dialog = dialogs.registry().previewYaml(id, yamlContent, player, messages.resolveLocale(player), variables);
+        player.showDialog(dialog);
+    }
+
+    public void previewMenuYaml(Player player, String id, String yamlContent) {
+        menus.registry().compileDraftYaml(id, yamlContent).open(player, MenuSession.EMPTY);
+    }
+
     public ValidationReport validateUi(Path rootDir, MessageBundle bundle) {
         return validateUiStatic(rootDir, configManager, bundle);
     }

@@ -203,6 +203,7 @@ public final class SavedItems implements CustomItemProvider, AutoCloseable {
     @Override public String namespace() { return "saved"; }
     @Override public boolean isAvailable() { return active; }
     @Override public boolean matchesPlainItems() { return true; }
+    @Override public java.util.Collection<String> knownItemIds() { return ids(); }
     @Override public @Nullable String identifyItem(ItemStack stack) { return null; }
 
     @Override public @Nullable ItemStack buildItem(String id) {
